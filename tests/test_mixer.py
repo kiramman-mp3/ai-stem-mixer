@@ -1,0 +1,113 @@
+"""Pruebas unitarias para el Módulo 4 (`src/mixer.py`)."""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+
+from src.db import TrackMetadata
+from src.mixer import (
+    TransitionStrategy,
+    apply_progressive_highpass,
+    apply_vocal_reverb_echo,
+    choose_transition_strategy,
+    render_transition_window,
+    soft_limit_master,
+)
+from src.sequencer import TransitionEdge
+
+
+def _track(
+    track_id: int,
+    bpm: float = 124.0,
+    camelot: str = "8A",
+    v_in: float = 0.1,
+    v_out: float = 0.1,
+) -> TrackMetadata:
+    return TrackMetadata(
+        id=track_id,
+        file_hash=f"h{track_id}",
+        file_path=f"/music/t{track_id}.wav",
+        file_name=f"t{track_id}.wav",
+        file_size_bytes=100,
+        duration_sec=180.0,
+        sample_rate=44100,
+        bpm=bpm,
+        beat_grid=[0.0, 0.5],
+        downbeat_grid=[0.0],
+        rms_energy=0.2,
+        key_musical="A minor",
+        camelot_code=camelot,
+        intro_start_sec=0.0,
+        intro_end_sec=16.0,
+        outro_start_sec=150.0,
+        outro_end_sec=180.0,
+        vocal_ratio_intro=v_in,
+        vocal_ratio_outro=v_out,
+    )
+
+
+class TestMixer(unittest.TestCase):
+    def test_choose_transition_strategy(self) -> None:
+        t_a = _track(1, v_out=0.1)
+        t_b = _track(2, v_in=0.1)
+        compat_edge = TransitionEdge(1, 2, 1.0, 0.01, True, 0.0, True)
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b, compat_edge),
+            TransitionStrategy.BASS_SWAP,
+        )
+
+        t_a_vox = _track(1, v_out=0.55)
+        t_b_inst = _track(2, v_in=0.10)
+        self.assertEqual(
+            choose_transition_strategy(t_a_vox, t_b_inst, compat_edge),
+            TransitionStrategy.ACAPELLA_OUT,
+        )
+
+        clash_edge = TransitionEdge(1, 2, 40.0, 0.12, False, 5.0, False)
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b, clash_edge),
+            TransitionStrategy.DRUM_ROLL_CUT,
+        )
+
+    def test_soft_limit_master_prevents_clipping(self) -> None:
+        sr = 44100
+        loud = np.ones((2, 2048), dtype=np.float32) * 2.5
+        limited = soft_limit_master(loud, sr, ceiling_db=-0.5)
+        ceiling = float(10.0 ** (-0.5 / 20.0))
+        self.assertLessEqual(float(np.max(np.abs(limited))), ceiling + 1e-4)
+
+    def test_render_all_three_strategies(self) -> None:
+        sr = 8000
+        bar_samples = 400
+        length = bar_samples * 16
+        stems_a = {
+            name: np.ones((2, length), dtype=np.float32) * 0.2
+            for name in ("vocals", "drums", "bass", "other")
+        }
+        stems_b = {
+            name: np.ones((2, length), dtype=np.float32) * 0.2
+            for name in ("vocals", "drums", "bass", "other")
+        }
+
+        for strategy in (
+            TransitionStrategy.BASS_SWAP,
+            TransitionStrategy.ACAPELLA_OUT,
+            TransitionStrategy.DRUM_ROLL_CUT,
+        ):
+            out = render_transition_window(stems_a, stems_b, sr, strategy, bar_samples)
+            self.assertEqual(out.shape[0], 2)
+            self.assertGreater(out.shape[1], 0)
+
+    def test_dsp_effects_preserve_shape(self) -> None:
+        sr = 8000
+        audio = np.random.default_rng(42).normal(0, 0.2, size=(2, 4000)).astype(np.float32)
+        hpf = apply_progressive_highpass(audio, sr, num_slices=8)
+        rev = apply_vocal_reverb_echo(audio, sr)
+        self.assertEqual(hpf.shape, audio.shape)
+        self.assertEqual(rev.shape, audio.shape)
+
+
+if __name__ == "__main__":
+    unittest.main()
