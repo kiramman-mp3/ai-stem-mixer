@@ -1,0 +1,20 @@
+# Core audio DSP & numerical computing
+numpy>=1.26.0
+scipy>=1.11.0
+soundfile>=0.12.1
+
+# Musical analysis (BPM, beat-tracking, key detection)
+librosa>=0.10.1
+
+# Stem separation (Demucs htdemucs)
+demucs>=4.0.1
+torch>=2.1.0
+torchaudio>=2.1.0
+
+# Audio manipulation, time-stretching & FX (used in rendering/mixing)
+pyrubberband>=0.3.0
+pedalboard>=0.9.0
+
+# CLI & utilities
+typer>=0.12.0
+rich>=13.7.0

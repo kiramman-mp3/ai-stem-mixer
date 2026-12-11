@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Project data & cache
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Audio outputs
+*.wav
+*.flac
+*.mp3
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
