@@ -18,6 +18,8 @@ from src.mixer import (
     compute_loudness_gain,
     compute_vocal_ducking_envelope,
     find_first_active_beat_sample,
+    find_highlight_cue_in,
+    find_highlight_cue_out,
     render_transition_window,
     soft_limit_master,
     synthesize_noise_sweep,
@@ -156,6 +158,27 @@ class TestMixer(unittest.TestCase):
         drums = np.zeros((2, 2000), dtype=np.float32)
         drums[:, 1050] = 0.9
         self.assertEqual(align_beat_transient(drums, 1000, sr, search_ms=80), 1050)
+
+    def test_highlight_cue_in_and_out(self) -> None:
+        sr = 1000
+        total = sr * 100  # 100s
+        stems = {
+            name: np.ones((2, total), dtype=np.float32) * 0.05
+            for name in ("vocals", "drums", "bass", "other")
+        }
+        # Drop destacado en el segundo 18 (18% de la pista) y coro fuerte en 55s
+        stems["drums"][:, sr * 18:sr * 30] = 0.5
+        stems["bass"][:, sr * 18:sr * 30] = 0.5
+        stems["drums"][:, sr * 52:sr * 66] = 0.6
+        stems["other"][:, sr * 52:sr * 66] = 0.5
+        track = _track(1)
+        cue_in = find_highlight_cue_in(stems, sr, track)
+        self.assertGreaterEqual(cue_in, sr * 16)
+        self.assertLessEqual(cue_in, sr * 22)
+
+        cue_out = find_highlight_cue_out(stems, sr, track, prev_offset=cue_in, trans_samples=sr * 8)
+        self.assertGreaterEqual(cue_out, sr * 48)
+        self.assertLessEqual(cue_out, sr * 68)
 
 
 if __name__ == "__main__":
