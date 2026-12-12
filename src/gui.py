@@ -58,6 +58,32 @@ def find_active_segment(
     return timeline[0]
 
 
+def find_next_transition_time(
+    timeline: list[TimelineSegment],
+    current_sec: float,
+    lead_in_sec: float = 3.0,
+) -> float | None:
+    """Retorna el segundo previo a la siguiente transición en `timeline`."""
+    for seg in timeline:
+        if seg.is_transition and seg.start_sec > current_sec + 1.0:
+            return round(max(0.0, seg.start_sec - lead_in_sec), 3)
+    return None
+
+
+def slice_wav_from_second(source_wav: Path, target_wav: Path, start_sec: float) -> float:
+    """Crea un WAV temporal desde `start_sec` hasta el final para seek instantáneo."""
+    import soundfile as sf
+
+    with sf.SoundFile(str(source_wav), mode="r") as src:
+        sr = src.samplerate
+        total_frames = len(src)
+        start_frame = max(0, min(total_frames - 1, int(start_sec * sr)))
+        src.seek(start_frame)
+        remaining = src.read(dtype="float32", always_2d=True)
+        sf.write(str(target_wav), remaining, sr, subtype="PCM_24")
+        return round(start_frame / float(sr), 3)
+
+
 def get_neural_net_snapshot(
     db: DatabaseManager,
     model_name: str = DEFAULT_DEMUCS_MODEL,
@@ -100,6 +126,7 @@ class StemMixerGUI:
         self._mix_result: MixRenderResult | None = None
         self._is_playing = False
         self._play_started_at = 0.0
+        self._is_scrubbing = False
         self._busy = False
 
         self.folder_var = tk.StringVar(value=str(Path.cwd() / "music_test"))
@@ -244,8 +271,37 @@ class StemMixerGUI:
             fg=FG_PRIMARY,
             font=("Consolas", 13, "bold"),
         ).pack(pady=(6, 4))
-        self.master_progress = ttk.Progressbar(bridge, mode="determinate", maximum=100)
-        self.master_progress.pack(fill=tk.X, pady=(0, 8))
+        self.seek_var = tk.DoubleVar(value=0.0)
+        self.seek_scale = tk.Scale(
+            bridge,
+            variable=self.seek_var,
+            from_=0.0,
+            to=100.0,
+            orient=tk.HORIZONTAL,
+            showvalue=False,
+            bg=BG_CARD,
+            fg=FG_PRIMARY,
+            troughcolor=BG_ELEVATED,
+            activebackground=ACCENT_A,
+            highlightthickness=0,
+            bd=0,
+            sliderlength=16,
+        )
+        self.seek_scale.pack(fill=tk.X, pady=(0, 8))
+        self.seek_scale.bind("<ButtonPress-1>", self._on_scrub_start)
+        self.seek_scale.bind("<ButtonRelease-1>", self._on_scrub_end)
+
+        seek_btns = tk.Frame(bridge, bg=BG_CARD)
+        seek_btns.pack(fill=tk.X, pady=(2, 4))
+        self._make_btn(seek_btns, "<< -15s", lambda: self._on_seek_delta(-15.0), BG_ELEVATED).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3)
+        )
+        self._make_btn(seek_btns, "Sig. Transición", self._on_jump_next_transition, "#7c3aed").pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=3
+        )
+        self._make_btn(seek_btns, "+15s >>", lambda: self._on_seek_delta(15.0), BG_ELEVATED).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0)
+        )
 
         self.deck_b_cover_lbl = self._build_deck_card(
             decks_frame,
@@ -614,9 +670,71 @@ class StemMixerGUI:
             except Exception:
                 pass
         self._is_playing = False
+        self._is_scrubbing = False
         self.bridge_badge_var.set("DETENIDO")
         self.trans_progress["value"] = 0
-        self.master_progress["value"] = 0
+        self.seek_var.set(0.0)
+
+    def _on_scrub_start(self, _event: tk.Event[Any]) -> None:
+        self._is_scrubbing = True
+
+    def _on_scrub_end(self, _event: tk.Event[Any]) -> None:
+        self._is_scrubbing = False
+        if self._mix_result is None:
+            return
+        pct = float(self.seek_var.get())
+        target = (pct / 100.0) * self._mix_result.duration_sec
+        self._seek_to(target)
+
+    def _on_seek_delta(self, delta_sec: float) -> None:
+        if self._mix_result is None:
+            return
+        current = (
+            time.monotonic() - self._play_started_at
+            if self._is_playing
+            else (self.seek_var.get() / 100.0) * self._mix_result.duration_sec
+        )
+        self._seek_to(current + delta_sec)
+
+    def _on_jump_next_transition(self) -> None:
+        if self._mix_result is None:
+            return
+        current = (
+            time.monotonic() - self._play_started_at
+            if self._is_playing
+            else (self.seek_var.get() / 100.0) * self._mix_result.duration_sec
+        )
+        target = find_next_transition_time(self._mix_result.timeline, current)
+        if target is None:
+            self._log("[Audio] No quedan transiciones posteriores en el set.")
+            return
+        self._seek_to(target)
+
+    def _seek_to(self, target_sec: float) -> None:
+        if self._mix_result is None:
+            return
+        total = max(self._mix_result.duration_sec, 0.1)
+        clamped = max(0.0, min(total - 0.5, target_sec))
+        try:
+            import winsound
+
+            winsound.PlaySound(None, winsound.SND_PURGE)
+            if clamped <= 0.05:
+                play_file = self._mix_result.output_path
+                actual_sec = 0.0
+            else:
+                DATA_DIR.mkdir(parents=True, exist_ok=True)
+                seek_wav = DATA_DIR / "live_seek.wav"
+                actual_sec = slice_wav_from_second(self._mix_result.output_path, seek_wav, clamped)
+                play_file = seek_wav
+            winsound.PlaySound(str(play_file), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except Exception as exc:
+            self._log(f"[Audio] Error al adelantar a {format_mmss(clamped)}: {exc}")
+            return
+
+        self._play_started_at = time.monotonic() - actual_sec
+        self._is_playing = True
+        self._update_live_decks()
 
     def _update_live_decks(self) -> None:
         if not self._is_playing or self._mix_result is None:
@@ -630,7 +748,8 @@ class StemMixerGUI:
             return
 
         self.clock_var.set(f"{format_mmss(elapsed)} / {format_mmss(total)}")
-        self.master_progress["value"] = min(100.0, (elapsed / total) * 100.0)
+        if not self._is_scrubbing:
+            self.seek_var.set(min(100.0, (elapsed / total) * 100.0))
 
         seg = find_active_segment(self._mix_result.timeline, elapsed)
         if seg is None:
