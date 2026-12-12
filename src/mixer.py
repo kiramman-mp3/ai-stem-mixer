@@ -94,16 +94,31 @@ def choose_transition_strategy(
     edge: TransitionEdge | None = None,
     vocals_a_rms: float | None = None,
     full_a_rms: float | None = None,
+    vocals_b_rms: float | None = None,
+    full_b_rms: float | None = None,
+    prev_strategy: TransitionStrategy | None = None,
 ) -> TransitionStrategy:
-    """Selecciona la estrategia DJ según armonía, BPM y presencia vocal real."""
-    has_outro_vocals = track_a.vocal_ratio_outro >= 0.25
-    if vocals_a_rms is not None and full_a_rms is not None and full_a_rms > 1e-6:
-        has_outro_vocals = has_outro_vocals or ((vocals_a_rms / full_a_rms) >= 0.22)
+    """Selecciona la estrategia DJ evitando saturar en acapella o cortes bruscos."""
+    vox_a_ratio = (
+        vocals_a_rms / full_a_rms
+        if (vocals_a_rms is not None and full_a_rms is not None and full_a_rms > 1e-6)
+        else track_a.vocal_ratio_outro
+    )
+    vox_b_ratio = (
+        vocals_b_rms / full_b_rms
+        if (vocals_b_rms is not None and full_b_rms is not None and full_b_rms > 1e-6)
+        else track_b.vocal_ratio_intro
+    )
 
     can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.14)
 
     if can_beatmatch:
-        if has_outro_vocals:
+        # Acapella Out solo si A tiene voz clara, B entra más instrumental y no repetimos seguido
+        if (
+            vox_a_ratio >= 0.34
+            and vox_b_ratio <= 0.28
+            and prev_strategy != TransitionStrategy.ACAPELLA_OUT
+        ):
             return TransitionStrategy.ACAPELLA_OUT
         return TransitionStrategy.BASS_SWAP
 
@@ -312,18 +327,23 @@ def snap_to_nearest_downbeat(
     downbeat_grid: list[float],
     min_sample: int,
     max_sample: int,
+    max_snap_sec: float = 2.5,
 ) -> int:
-    """Ajusta un punto de mezcla al downbeat más cercano dentro de los límites."""
+    """Ajusta un punto de mezcla al downbeat más cercano dentro de ±max_snap_sec."""
+    clamped = max(min_sample, min(max_sample, target_sample))
     if not downbeat_grid or max_sample <= min_sample:
-        return max(min_sample, min(max_sample, target_sample))
+        return clamped
     candidates = [
         int(sec * sample_rate)
         for sec in downbeat_grid
         if min_sample <= int(sec * sample_rate) <= max_sample
     ]
     if not candidates:
-        return max(min_sample, min(max_sample, target_sample))
-    return min(candidates, key=lambda idx: abs(idx - target_sample))
+        return clamped
+    nearest = min(candidates, key=lambda idx: abs(idx - clamped))
+    if abs(nearest - clamped) > int(max_snap_sec * sample_rate):
+        return clamped
+    return nearest
 
 
 def align_beat_transient(
@@ -342,6 +362,83 @@ def align_beat_transient(
     mono = np.mean(np.abs(drums_audio[:, start:end]), axis=0)
     peak_offset = int(np.argmax(mono))
     return start + peak_offset
+
+
+def find_highlight_cue_in(
+    stems: dict[str, np.ndarray],
+    sample_rate: int,
+    track: TrackMetadata,
+) -> int:
+    """Encuentra el primer drop/groove destacado de B para entrar en un momento bueno."""
+    groove = stems["drums"] + stems["bass"]
+    total = groove.shape[1]
+    win = max(1, sample_rate * 2)
+    if total <= win * 2:
+        return find_first_active_beat_sample(stems, sample_rate, track)
+
+    energies = [
+        stem_rms(groove[:, i:i + win])
+        for i in range(0, total - win, win)
+    ]
+    peak_energy = max(energies) if energies else 0.0
+    threshold = peak_energy * 0.78
+
+    min_idx = min(total - win, int(max(4.0 * sample_rate, total * 0.06)))
+    max_idx = min(total - win, int(total * 0.42))
+    chosen = find_first_active_beat_sample(stems, sample_rate, track)
+
+    for block_idx, energy in enumerate(energies):
+        sample_idx = block_idx * win
+        if min_idx <= sample_idx <= max_idx and energy >= threshold:
+            chosen = sample_idx
+            break
+
+    chosen = snap_to_nearest_downbeat(
+        chosen,
+        sample_rate,
+        track.downbeat_grid,
+        min_sample=0,
+        max_sample=max(0, total - win),
+    )
+    return align_beat_transient(stems["drums"], chosen, sample_rate)
+
+
+def find_highlight_cue_out(
+    stems: dict[str, np.ndarray],
+    sample_rate: int,
+    track: TrackMetadata,
+    prev_offset: int,
+    trans_samples: int,
+) -> int:
+    """Encuentra el punto destacado de salida (Hot Cue Out) tras ~40-65s de groove."""
+    groove = stems["drums"] + stems["bass"] + stems["other"]
+    total = groove.shape[1]
+    min_play = int(38.0 * sample_rate)
+    min_idx = max(prev_offset + min_play, int(total * 0.38))
+    max_idx = max(prev_offset, min(int(total * 0.80), total - trans_samples))
+    if min_idx >= max_idx:
+        return max(prev_offset, total - trans_samples)
+
+    win = max(1, sample_rate * 2)
+    target_idx = min(max_idx, prev_offset + int(58.0 * sample_rate))
+    best_idx = target_idx
+    best_score = -1.0
+
+    for idx in range(min_idx, max_idx, win):
+        energy = stem_rms(groove[:, idx:min(total, idx + win)])
+        dist_penalty = abs(idx - target_idx) / float(max(sample_rate * 30, 1))
+        score = energy - 0.05 * dist_penalty
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return snap_to_nearest_downbeat(
+        best_idx,
+        sample_rate,
+        track.downbeat_grid,
+        min_sample=prev_offset,
+        max_sample=max(prev_offset, total - trans_samples),
+    )
 
 
 def apply_vocal_reverb_echo(audio: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -728,7 +825,8 @@ class StemMixer:
         if len(loaded) == 1:
             append_segment(self._sum_stems(loaded[0][1]), loaded[0][0].track)
         else:
-            prev_offset = 0
+            prev_offset = find_highlight_cue_in(loaded[0][1], master_sr, loaded[0][0].track)
+            prev_strategy: TransitionStrategy | None = None
             for idx in range(len(loaded) - 1):
                 step_a, stems_a, _ = loaded[idx]
                 step_b, stems_b, _ = loaded[idx + 1]
@@ -738,26 +836,32 @@ class StemMixer:
                 bar_sec = (60.0 / max(track_a.bpm, 1.0)) * BEATS_PER_BAR
                 bar_samples = max(1, int(bar_sec * master_sr))
                 a_len = stems_a["drums"].shape[1]
+                b_len_raw = stems_b["drums"].shape[1]
 
-                probe_start = max(
-                    prev_offset,
-                    min(a_len - bar_samples * 8, int(track_a.outro_start_sec * master_sr)),
+                # Calcular Hot Cue Out (momento destacado de A) y Hot Cue In (drop de B)
+                est_trans = bar_samples * 8
+                cue_out_a = find_highlight_cue_out(
+                    stems_a, master_sr, track_a, prev_offset, est_trans
                 )
+                cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
+
                 probe_a = self._slice_stems(
-                    stems_a,
-                    probe_start,
-                    min(a_len, probe_start + bar_samples * 8),
+                    stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
                 )
-                vox_rms = stem_rms(probe_a["vocals"])
-                full_rms = stem_rms(self._sum_stems(probe_a))
-
+                probe_b = self._slice_stems(
+                    stems_b, cue_in_b_raw, min(b_len_raw, cue_in_b_raw + bar_samples * 8)
+                )
                 strategy = choose_transition_strategy(
                     track_a,
                     track_b,
                     step_b.incoming_edge,
-                    vocals_a_rms=vox_rms,
-                    full_a_rms=full_rms,
+                    vocals_a_rms=stem_rms(probe_a["vocals"]),
+                    full_a_rms=stem_rms(self._sum_stems(probe_a)),
+                    vocals_b_rms=stem_rms(probe_b["vocals"]),
+                    full_b_rms=stem_rms(self._sum_stems(probe_b)),
+                    prev_strategy=prev_strategy,
                 )
+                prev_strategy = strategy
 
                 stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
                 if strategy != TransitionStrategy.DRUM_ROLL_CUT and abs(stretch_rate - 1.0) >= 1e-4:
@@ -769,24 +873,15 @@ class StemMixer:
                     stems_b_adj = stems_b
                     stretch_rate = 1.0
 
-                trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 12
+                trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 8
                 trans_samples = bar_samples * trans_bars
 
-                min_outro_sample = max(int(a_len * 0.72), a_len - int(32.0 * master_sr))
-                outro_sample = max(min_outro_sample, int(track_a.outro_start_sec * master_sr))
-                outro_start_idx = snap_to_nearest_downbeat(
-                    outro_sample,
-                    master_sr,
-                    track_a.downbeat_grid,
-                    min_sample=max(prev_offset, min_outro_sample),
-                    max_sample=max(prev_offset, a_len - trans_samples),
-                )
+                outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
                 if outro_start_idx > prev_offset:
                     body_slice = self._slice_stems(stems_a, prev_offset, outro_start_idx)
                     append_segment(self._sum_stems(body_slice), track_a)
 
-                b_entry = find_first_active_beat_sample(stems_b_adj, master_sr, track_b)
-                b_entry = align_beat_transient(stems_b_adj["drums"], b_entry, master_sr)
+                b_entry = find_highlight_cue_in(stems_b_adj, master_sr, track_b)
                 b_len = stems_b_adj["drums"].shape[1]
                 if b_entry + trans_samples > b_len:
                     b_entry = max(0, b_len - trans_samples)
