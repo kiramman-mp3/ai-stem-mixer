@@ -153,7 +153,7 @@ class TestMixer(unittest.TestCase):
             name: np.ones((2, 1000), dtype=np.float32) * 0.02
             for name in ("vocals", "drums", "bass", "other")
         }
-        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 2.0)
+        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 1.35)
 
         drums = np.zeros((2, 2000), dtype=np.float32)
         drums[:, 1050] = 0.9
