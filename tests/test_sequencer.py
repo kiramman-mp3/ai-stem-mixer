@@ -9,6 +9,7 @@ from src.sequencer import (
     PlaylistSequencer,
     bpm_transition_cost,
     camelot_distance,
+    compute_energy_level,
     parse_camelot,
 )
 
@@ -56,6 +57,8 @@ class TestSequencer(unittest.TestCase):
         self.assertFalse(within_bad)
         self.assertGreater(ratio_bad, 0.06)
         self.assertGreater(cost_bad, 25.0)
+        self.assertEqual(compute_energy_level(0.02), 1)
+        self.assertEqual(compute_energy_level(0.30), 10)
 
     def test_sequence_orders_smooth_camelot_and_bpm_chain(self) -> None:
         tracks = [

@@ -17,6 +17,7 @@ from src.mixer import (
     compute_beatmatch_rate,
     compute_loudness_gain,
     compute_vocal_ducking_envelope,
+    evaluate_mix_reward,
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
@@ -103,12 +104,27 @@ class TestMixer(unittest.TestCase):
 
         for strategy in (
             TransitionStrategy.BASS_SWAP,
+            TransitionStrategy.STEM_SWAP,
             TransitionStrategy.ACAPELLA_OUT,
             TransitionStrategy.DRUM_ROLL_CUT,
+            TransitionStrategy.FILTER_SWEEP,
         ):
-            out = render_transition_window(stems_a, stems_b, sr, strategy, bar_samples)
+            out = render_transition_window(
+                stems_a, stems_b, sr, strategy, bar_samples, harmonic_compatible=False, bpm_a=124.0
+            )
             self.assertEqual(out.shape[0], 2)
             self.assertGreater(out.shape[1], 0)
+
+    def test_evaluate_mix_reward_penalizes_clash(self) -> None:
+        n = 100
+        drums = np.ones((2, n), dtype=np.float32) * 0.25
+        clean_a = np.concatenate([np.ones(50), np.zeros(50)]).astype(np.float32)
+        clean_b = 1.0 - clean_a
+        clash = np.ones(n, dtype=np.float32)
+
+        good_score = evaluate_mix_reward(clean_a, clean_b, clean_a, clean_b, drums)
+        bad_score = evaluate_mix_reward(clash, clash, clash, clash, drums)
+        self.assertGreater(good_score, bad_score)
 
     def test_dsp_effects_preserve_shape(self) -> None:
         sr = 8000
