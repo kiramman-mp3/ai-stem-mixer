@@ -79,6 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
     )
+    subparsers.add_parser(
+        "gui",
+        help="Abre la interfaz gráfica de estudio DJ con portadas y monitor neuronal.",
+    )
 
     return parser
 
@@ -206,6 +210,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_build_mix(args, db)
     if args.command == "status":
         return handle_status(db)
+    if args.command == "gui":
+        from src.gui import launch_gui
+
+        launch_gui(db_path=args.db, cache_dir=args.cache_dir)
+        return 0
     return 1
 
 

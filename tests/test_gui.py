@@ -1,0 +1,83 @@
+"""Pruebas unitarias para helpers de la interfaz gráfica (`src/gui.py`)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from src.db import DatabaseManager, TrackMetadata
+from src.gui import find_active_segment, format_mmss, get_neural_net_snapshot
+from src.mixer import TimelineSegment, TransitionStrategy
+
+
+def _track(track_id: int, name: str) -> TrackMetadata:
+    return TrackMetadata(
+        id=track_id,
+        file_hash=f"hash_{track_id}",
+        file_path=f"/music/{name}",
+        file_name=name,
+        file_size_bytes=100,
+        duration_sec=120.0,
+        sample_rate=44100,
+        bpm=124.0,
+        beat_grid=[0.0, 0.5],
+        downbeat_grid=[0.0],
+        rms_energy=0.2,
+        key_musical="A minor",
+        camelot_code="8A",
+        intro_start_sec=0.0,
+        intro_end_sec=16.0,
+        outro_start_sec=100.0,
+        outro_end_sec=120.0,
+        vocal_ratio_intro=0.1,
+        vocal_ratio_outro=0.1,
+    )
+
+
+class TestGUIHelpers(unittest.TestCase):
+    def test_format_mmss(self) -> None:
+        self.assertEqual(format_mmss(0), "00:00")
+        self.assertEqual(format_mmss(125.7), "02:05")
+
+    def test_find_active_segment(self) -> None:
+        t1 = _track(1, "a.wav")
+        t2 = _track(2, "b.wav")
+        timeline = [
+            TimelineSegment(start_sec=0.0, end_sec=30.0, track_a=t1),
+            TimelineSegment(
+                start_sec=30.0,
+                end_sec=45.0,
+                track_a=t1,
+                track_b=t2,
+                strategy=TransitionStrategy.BASS_SWAP,
+                is_transition=True,
+            ),
+            TimelineSegment(start_sec=45.0, end_sec=80.0, track_a=t2),
+        ]
+
+        seg_body = find_active_segment(timeline, 12.0)
+        assert seg_body is not None
+        self.assertFalse(seg_body.is_transition)
+        self.assertEqual(seg_body.track_a.file_name, "a.wav")
+
+        seg_trans = find_active_segment(timeline, 35.0)
+        assert seg_trans is not None
+        self.assertTrue(seg_trans.is_transition)
+        self.assertEqual(seg_trans.strategy, TransitionStrategy.BASS_SWAP)
+        assert seg_trans.track_b is not None
+        self.assertEqual(seg_trans.track_b.file_name, "b.wav")
+
+    def test_neural_net_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "test.db")
+            db.upsert_track(_track(1, "a.wav"))
+            snap = get_neural_net_snapshot(db, preferred_device="cpu")
+            self.assertEqual(snap["device"], "cpu")
+            self.assertEqual(snap["total_tracks"], 1)
+            self.assertEqual(snap["cached_stems"], 0)
+            self.assertEqual(snap["pending_stems"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
