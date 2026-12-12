@@ -19,11 +19,13 @@ logger = logging.getLogger(__name__)
 
 
 class TransitionStrategy(str, Enum):
-    """Estrategias de mezcla automática soportadas por el motor."""
+    """Catálogo de 5 estrategias DJ profesionales con stems."""
 
-    BASS_SWAP = "bass_swap"
-    ACAPELLA_OUT = "acapella_out"
-    DRUM_ROLL_CUT = "drum_roll_cut"
+    BASS_SWAP = "bass_swap"          # Blend / EQ Mix
+    STEM_SWAP = "stem_swap"          # Stem Swap (intercambio en 2 bloques)
+    ACAPELLA_OUT = "acapella_out"    # Loop Roll / Acapella Intro
+    DRUM_ROLL_CUT = "drum_roll_cut"  # Echo Out / Reverb Freeze
+    FILTER_SWEEP = "filter_sweep"    # Bass Swap + Filter Sweep hacia drop
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,13 +115,19 @@ def choose_transition_strategy(
     can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
 
     if can_beatmatch:
-        # Acapella Out solo si A tiene voz clara, B entra más instrumental y no repetimos seguido
+        # Stem Swap si ambas tienen carga vocal/melódica que chocarían en mezcla larga
+        if vox_a_ratio >= 0.25 and vox_b_ratio >= 0.25:
+            return TransitionStrategy.STEM_SWAP
+        # Loop Roll / Acapella si A tiene voz clara y B entra más instrumental
         if (
             vox_a_ratio >= 0.34
             and vox_b_ratio <= 0.28
             and prev_strategy != TransitionStrategy.ACAPELLA_OUT
         ):
             return TransitionStrategy.ACAPELLA_OUT
+        # Filter Sweep si B sube claramente la energía hacia un drop
+        if track_b.rms_energy > track_a.rms_energy * 1.12:
+            return TransitionStrategy.FILTER_SWEEP
         return TransitionStrategy.BASS_SWAP
 
     if edge is not None and (not edge.harmonic_compatible or not edge.bpm_within_limit):
@@ -448,28 +456,33 @@ def find_highlight_cue_out(
     )
 
 
-def apply_vocal_reverb_echo(audio: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Aplica eco rítmico y reverb espacial estilo club a las voces salientes."""
+def apply_vocal_reverb_echo(
+    audio: np.ndarray,
+    sample_rate: int,
+    bpm: float = 120.0,
+) -> np.ndarray:
+    """Aplica eco rítmico (3/4 de tiempo sincronizado al BPM) y reverb espacial."""
     stereo = _ensure_stereo(audio)
     if stereo.shape[1] == 0:
         return stereo
 
+    delay_sec = float(np.clip(0.75 * (60.0 / max(bpm, 60.0)), 0.15, 0.75))
     try:
         from pedalboard import Delay, HighpassFilter, Pedalboard, Reverb
 
         board = Pedalboard(
             [
                 HighpassFilter(cutoff_frequency_hz=260.0),
-                Delay(delay_seconds=0.375, feedback=0.25, mix=0.18),
+                Delay(delay_seconds=delay_sec, feedback=0.25, mix=0.18),
                 Reverb(room_size=0.42, damping=0.60, wet_level=0.18, dry_level=0.95),
             ]
         )
         return _ensure_stereo(board(stereo, sample_rate))
     except ImportError:
         out = stereo.copy()
-        delay_samples = int(0.375 * sample_rate)
+        delay_samples = int(delay_sec * sample_rate)
         if 0 < delay_samples < stereo.shape[1]:
-            out[:, delay_samples:] += 0.32 * stereo[:, :-delay_samples]
+            out[:, delay_samples:] += 0.25 * stereo[:, :-delay_samples]
         return out
 
 
@@ -577,16 +590,33 @@ def _build_stutter_riser(drums_chunk: np.ndarray, bar_samples: int) -> np.ndarra
     return out
 
 
+def evaluate_mix_reward(
+    bass_a_env: np.ndarray,
+    bass_b_env: np.ndarray,
+    vox_a_env: np.ndarray,
+    vox_b_env: np.ndarray,
+    drums_out: np.ndarray,
+) -> float:
+    """Función de recompensa (Sección 4): penaliza choque bajo/voz, premia batería."""
+    bass_overlap = float(np.mean(np.minimum(bass_a_env, bass_b_env)))
+    vox_overlap = float(np.mean(np.minimum(vox_a_env, vox_b_env)))
+    drum_continuity = min(1.0, stem_rms(drums_out) * 4.0)
+    score = 1.0 - (0.5 * bass_overlap + 0.4 * vox_overlap) + 0.2 * drum_continuity
+    return round(float(np.clip(score, 0.0, 1.0)), 4)
+
+
 def render_transition_window(
     stems_a: dict[str, np.ndarray],
     stems_b: dict[str, np.ndarray],
     sample_rate: int,
     strategy: TransitionStrategy,
     bar_samples: int,
+    harmonic_compatible: bool = True,
+    bpm_a: float = 120.0,
 ) -> np.ndarray:
     """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
-        # Clean Echo-Out + Gentle Filter Wash (4 compases) -> Drop limpio de B con cola reverb
+        # Echo Out / Reverb Freeze sincronizado al BPM -> Golpe 1 de B con cola
         bars = 4
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
@@ -598,6 +628,7 @@ def render_transition_window(
         echo_vox_other = apply_vocal_reverb_echo(
             stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len],
             sample_rate,
+            bpm=bpm_a,
         )
         echo_vox_other = apply_progressive_highpass(
             echo_vox_other, sample_rate, start_cutoff_hz=80.0, end_cutoff_hz=650.0, num_slices=8
@@ -610,10 +641,11 @@ def render_transition_window(
         tail_source = apply_vocal_reverb_echo(
             stems_a["vocals"][:, tail_start:win_len] + stems_a["other"][:, tail_start:win_len],
             sample_rate,
+            bpm=bpm_a,
         )
         tail_pad = np.zeros((2, b_len), dtype=np.float32)
         t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.45, 0.0)
+        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.42, 0.0)
 
         drop_b = (
             stems_b["vocals"][:, :b_len]
@@ -624,7 +656,7 @@ def render_transition_window(
         )
         return np.concatenate([build_part, drop_b], axis=1)
 
-    bars = 16
+    bars = 8
     window_len = max(16, bar_samples * bars)
     len_a = min(window_len, stems_a["drums"].shape[1])
     len_b = min(window_len, stems_b["drums"].shape[1])
@@ -633,11 +665,68 @@ def render_transition_window(
     duck_b_by_vox_a = compute_vocal_ducking_envelope(
         stems_a["vocals"][:, :mix_len], sample_rate, depth=0.55
     )
+    # Excepción armónica (Sección 1.3): si no son compatibles, silenciar melodía/voz de A rápido
+    harm_mute_a = (
+        np.ones(mix_len, dtype=np.float32)
+        if harmonic_compatible
+        else _smooth_step_mask(mix_len, max(1, int(mix_len * 0.15)), ramp_samples=1024)
+    )
+
+    if strategy == TransitionStrategy.STEM_SWAP:
+        # Bloque 1: drums+bass de A + melodía(other) de B; Bloque 2: swap bass+drums
+        mid = mix_len // 2
+        swap_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=1024)
+        swap_mask_b = 1.0 - swap_mask_a
+
+        drums_a = stems_a["drums"][:, :mix_len] * swap_mask_a
+        bass_a = stems_a["bass"][:, :mix_len] * swap_mask_a
+        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 0.7, 0.0) * harm_mute_a
+        vox_a = stems_a["vocals"][:, :mix_len] * _smooth_step_mask(
+            mix_len, int(mix_len * 0.35), ramp_samples=1024
+        ) * harm_mute_a
+
+        drums_b = stems_b["drums"][:, :mix_len] * swap_mask_b
+        bass_b = stems_b["bass"][:, :mix_len] * swap_mask_b
+        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.45, 1.0)
+        vox_b = stems_b["vocals"][:, :mix_len] * (
+            1.0 - _smooth_step_mask(mix_len, int(mix_len * 0.45), ramp_samples=1024)
+        )
+        return drums_a + bass_a + other_a + vox_a + drums_b + bass_b + other_b + vox_b
+
+    if strategy == TransitionStrategy.FILTER_SWEEP:
+        # Bass Swap + Filter Sweep: HPF progresivo en A mientras B sube sin graves hasta el drop
+        drop_pt = max(1, int(mix_len * 0.85))
+        bass_mask_a = _smooth_step_mask(mix_len, drop_pt, ramp_samples=512)
+        bass_mask_b = 1.0 - bass_mask_a
+
+        a_non_bass = (
+            stems_a["drums"][:, :mix_len]
+            + stems_a["other"][:, :mix_len] * harm_mute_a
+            + stems_a["vocals"][:, :mix_len] * harm_mute_a
+        )
+        a_swept = apply_progressive_highpass(
+            a_non_bass, sample_rate, start_cutoff_hz=40.0, end_cutoff_hz=1400.0, num_slices=16
+        ) * fade_out_eq
+
+        b_non_bass = (
+            stems_b["drums"][:, :mix_len]
+            + stems_b["other"][:, :mix_len]
+            + stems_b["vocals"][:, :mix_len] * _linear_fade(mix_len, 0.2, 1.0)
+        ) * fade_in_eq
+
+        return (
+            a_swept
+            + stems_a["bass"][:, :mix_len] * bass_mask_a
+            + b_non_bass
+            + stems_b["bass"][:, :mix_len] * bass_mask_b
+        )
 
     if strategy == TransitionStrategy.ACAPELLA_OUT:
-        # Pro Mashup: Acapella de A sobre beat de B con X-filter y ducking reactivo
+        # Loop Roll / Acapella Intro: Acapella de A sobre beat de B con X-filter
         mid = mix_len // 2
-        vocals_a = apply_vocal_reverb_echo(stems_a["vocals"][:, :mix_len], sample_rate)
+        vocals_a = apply_vocal_reverb_echo(
+            stems_a["vocals"][:, :mix_len], sample_rate, bpm=bpm_a
+        ) * harm_mute_a
         vox_a_env = np.ones(mix_len, dtype=np.float32)
         vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.14)
         vocals_a *= vox_a_env
@@ -649,7 +738,7 @@ def render_transition_window(
             start_cutoff_hz=15000.0,
             end_cutoff_hz=350.0,
             num_slices=16,
-        ) * _linear_fade(mix_len, 0.90, 0.0)
+        ) * _linear_fade(mix_len, 0.90, 0.0) * harm_mute_a
         bass_a = stems_a["bass"][:, :mix_len] * _smooth_step_mask(mix_len, mid, ramp_samples=1024)
 
         drums_b = apply_progressive_highpass(
@@ -675,8 +764,8 @@ def render_transition_window(
 
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
-    # Estrategia 1: Complementary X-Filter EQ Blend + Bass Swap en compás 13
-    swap_point = max(1, int(mix_len * 0.75))
+    # Estrategia 1: Blend / EQ Mix (sin dos bajos simultáneos)
+    swap_point = max(1, int(mix_len * 0.65))
     bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=1024)
     bass_mask_b = 1.0 - bass_mask_a
 
@@ -693,7 +782,7 @@ def render_transition_window(
         start_cutoff_hz=15000.0,
         end_cutoff_hz=350.0,
         num_slices=16,
-    )
+    ) * harm_mute_a
     drums_b_filt = apply_progressive_highpass(
         stems_b["drums"][:, :mix_len],
         sample_rate,
@@ -709,7 +798,7 @@ def render_transition_window(
         num_slices=16,
     )
 
-    vox_a_fade = _linear_fade(mix_len, 0.95, 0.0)
+    vox_a_fade = _linear_fade(mix_len, 0.95, 0.0) * harm_mute_a
     vox_b_env = np.zeros(mix_len, dtype=np.float32)
     vox_b_env[swap_point:] = _linear_fade(mix_len - swap_point, 0.0, 1.0)
 
@@ -899,12 +988,19 @@ class StemMixer:
                 else:
                     win_b = win_b_raw
 
+                harmonic_ok = (
+                    True
+                    if step_b.incoming_edge is None
+                    else step_b.incoming_edge.harmonic_compatible
+                )
                 transition_audio = render_transition_window(
                     win_a,
                     win_b,
                     master_sr,
                     strategy,
                     bar_samples,
+                    harmonic_compatible=harmonic_ok,
+                    bpm_a=track_a.bpm,
                 )
                 append_segment(
                     transition_audio,

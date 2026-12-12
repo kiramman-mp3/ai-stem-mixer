@@ -88,14 +88,26 @@ def bpm_transition_cost(
     return round(cost, 6), round(diff_ratio, 6), within_limit
 
 
+def compute_energy_level(rms_energy: float) -> int:
+    """Mapea la energía RMS promedio a la escala DJ de intensidad del 1 al 10."""
+    if rms_energy <= 0.0:
+        return 1
+    # Rango típico RMS en música masterizada: 0.03 (suave) -> 0.30 (peak time)
+    scaled = 1.0 + ((rms_energy - 0.03) / 0.27) * 9.0
+    return int(max(1, min(10, round(scaled))))
+
+
 def evaluate_transition(track_a: TrackMetadata, track_b: TrackMetadata) -> TransitionEdge:
     """Calcula el peso de transición entre `track_a` -> `track_b` en el grafo."""
     cam_dist, harmonic_ok = camelot_distance(track_a.camelot_code, track_b.camelot_code)
     bpm_cost, bpm_ratio, bpm_ok = bpm_transition_cost(track_a.bpm, track_b.bpm)
-    energy_diff = abs(track_b.rms_energy - track_a.rms_energy)
+    energy_a = compute_energy_level(track_a.rms_energy)
+    energy_b = compute_energy_level(track_b.rms_energy)
+    energy_step = abs(energy_b - energy_a)
+    energy_penalty = energy_step * 0.4 + (3.0 if energy_step > 3 else 0.0)
 
     harmonic_weight = cam_dist * 3.0 if harmonic_ok else (12.0 + cam_dist * 4.0)
-    total_cost = round(harmonic_weight + bpm_cost + (energy_diff * 2.0), 6)
+    total_cost = round(harmonic_weight + bpm_cost + energy_penalty, 6)
 
     return TransitionEdge(
         from_track_id=track_a.id,
