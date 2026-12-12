@@ -12,6 +12,8 @@ from src.mixer import (
     apply_progressive_highpass,
     apply_vocal_reverb_echo,
     choose_transition_strategy,
+    compute_beatmatch_rate,
+    find_first_active_beat_sample,
     render_transition_window,
     soft_limit_master,
 )
@@ -107,6 +109,22 @@ class TestMixer(unittest.TestCase):
         rev = apply_vocal_reverb_echo(audio, sr)
         self.assertEqual(hpf.shape, audio.shape)
         self.assertEqual(rev.shape, audio.shape)
+
+    def test_compute_beatmatch_rate_half_double_time(self) -> None:
+        self.assertAlmostEqual(compute_beatmatch_rate(99.38, 198.76), 1.0, places=3)
+        self.assertAlmostEqual(compute_beatmatch_rate(124.0, 120.0), 124.0 / 120.0, places=3)
+        self.assertEqual(compute_beatmatch_rate(90.0, 140.0), 1.0)  # Fuera de rango seguro
+
+    def test_find_first_active_beat_skips_silence(self) -> None:
+        sr = 8000
+        stems = {
+            name: np.zeros((2, sr * 4), dtype=np.float32)
+            for name in ("vocals", "drums", "bass", "other")
+        }
+        stems["drums"][:, sr * 2:] = 0.25
+        track = _track(1)
+        idx = find_first_active_beat_sample(stems, sr, track)
+        self.assertGreaterEqual(idx, sr * 1)
 
 
 if __name__ == "__main__":
