@@ -115,8 +115,12 @@ def choose_transition_strategy(
     can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
 
     if can_beatmatch:
-        # Stem Swap si ambas tienen carga vocal/melódica que chocarían en mezcla larga
-        if vox_a_ratio >= 0.25 and vox_b_ratio >= 0.25:
+        # Stem Swap si ambas tienen alta carga vocal y no repetimos seguido
+        if (
+            vox_a_ratio >= 0.32
+            and vox_b_ratio >= 0.32
+            and prev_strategy != TransitionStrategy.STEM_SWAP
+        ):
             return TransitionStrategy.STEM_SWAP
         # Loop Roll / Acapella si A tiene voz clara y B entra más instrumental
         if (
@@ -692,32 +696,38 @@ def render_transition_window(
     duck_b_by_vox_a = compute_vocal_ducking_envelope(
         stems_a["vocals"][:, :mix_len], sample_rate, depth=0.55
     )
-    # Excepción armónica (Sección 1.3): si no son compatibles, silenciar melodía/voz de A rápido
+    # Excepción armónica suave: si no son compatibles, atenuar melodía/voz de A en la 1ra mitad
+    harm_ramp = max(2048, mix_len // 4)
     harm_mute_a = (
         np.ones(mix_len, dtype=np.float32)
         if harmonic_compatible
-        else _smooth_step_mask(mix_len, max(1, int(mix_len * 0.15)), ramp_samples=1024)
+        else _smooth_step_mask(mix_len, max(1, int(mix_len * 0.45)), ramp_samples=harm_ramp)
     )
 
     if strategy == TransitionStrategy.STEM_SWAP:
-        # Bloque 1: drums+bass de A + melodía(other) de B; Bloque 2: swap bass+drums
+        # Intercambio suave: drums/other en equal-power, bass swap limpio al centro, voces sin choque
         mid = mix_len // 2
-        swap_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=1024)
-        swap_mask_b = 1.0 - swap_mask_a
+        bass_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=max(2048, mix_len // 8))
+        bass_mask_b = 1.0 - bass_mask_a
 
-        drums_a = stems_a["drums"][:, :mix_len] * swap_mask_a
-        bass_a = stems_a["bass"][:, :mix_len] * swap_mask_a
-        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 0.7, 0.0) * harm_mute_a
-        vox_a = stems_a["vocals"][:, :mix_len] * _smooth_step_mask(
-            mix_len, int(mix_len * 0.35), ramp_samples=1024
-        ) * harm_mute_a
+        drums_a = stems_a["drums"][:, :mix_len] * fade_out_eq
+        bass_a = stems_a["bass"][:, :mix_len] * bass_mask_a
+        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 0.90, 0.0) * harm_mute_a
+        vox_a = stems_a["vocals"][:, :mix_len] * _linear_fade(mix_len, 0.95, 0.0) * harm_mute_a
 
-        drums_b = stems_b["drums"][:, :mix_len] * swap_mask_b
-        bass_b = stems_b["bass"][:, :mix_len] * swap_mask_b
-        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.45, 1.0)
-        vox_b = stems_b["vocals"][:, :mix_len] * (
-            1.0 - _smooth_step_mask(mix_len, int(mix_len * 0.45), ramp_samples=1024)
-        )
+        drums_b = apply_progressive_highpass(
+            stems_b["drums"][:, :mix_len],
+            sample_rate,
+            start_cutoff_hz=400.0,
+            end_cutoff_hz=30.0,
+            num_slices=16,
+        ) * fade_in_eq
+        bass_b = stems_b["bass"][:, :mix_len] * bass_mask_b
+        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.15, 1.0) * duck_b_by_vox_a
+        vox_b_env = np.zeros(mix_len, dtype=np.float32)
+        vox_b_start = int(mix_len * 0.55)
+        vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
+        vox_b = stems_b["vocals"][:, :mix_len] * vox_b_env
         return drums_a + bass_a + other_a + vox_a + drums_b + bass_b + other_b + vox_b
 
     if strategy == TransitionStrategy.FILTER_SWEEP:
