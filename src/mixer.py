@@ -145,28 +145,30 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
         ) from exc
 
 
-def apply_progressive_highpass(
+def _apply_progressive_filter(
     audio: np.ndarray,
     sample_rate: int,
-    start_cutoff_hz: float = 900.0,
-    end_cutoff_hz: float = 30.0,
-    num_slices: int = 16,
+    start_cutoff_hz: float,
+    end_cutoff_hz: float,
+    num_slices: int,
+    mode: str,
 ) -> np.ndarray:
-    """Aplica un barrido paso-alto progresivo de `start_cutoff_hz` a `end_cutoff_hz`."""
+    """Aplica un barrido paso-alto ('hp') o paso-bajo ('lp') progresivo por bloques."""
     stereo = _ensure_stereo(audio).copy()
     total_samples = stereo.shape[1]
     if total_samples < num_slices:
         return stereo
 
     try:
-        from pedalboard import HighpassFilter, Pedalboard
+        from pedalboard import HighpassFilter, LowpassFilter, Pedalboard
         use_pedalboard = True
     except ImportError:
         use_pedalboard = False
 
+    nyquist_safe = max(25.0, float(sample_rate) * 0.45)
     cutoffs = np.geomspace(
-        max(20.0, start_cutoff_hz),
-        max(20.0, end_cutoff_hz),
+        max(20.0, min(start_cutoff_hz, nyquist_safe)),
+        max(20.0, min(end_cutoff_hz, nyquist_safe)),
         num=num_slices,
     )
     slice_len = total_samples // num_slices
@@ -176,25 +178,162 @@ def apply_progressive_highpass(
         end = total_samples if idx == num_slices - 1 else (idx + 1) * slice_len
         chunk = stereo[:, start:end]
         if use_pedalboard:
-            board = Pedalboard([HighpassFilter(cutoff_frequency_hz=float(cutoff))])
-            stereo[:, start:end] = board(chunk, sample_rate)
+            filt = (
+                HighpassFilter(cutoff_frequency_hz=float(cutoff))
+                if mode == "hp"
+                else LowpassFilter(cutoff_frequency_hz=float(cutoff))
+            )
+            stereo[:, start:end] = Pedalboard([filt])(chunk, sample_rate)
         else:
             rc = 1.0 / (2.0 * np.pi * float(cutoff))
             dt = 1.0 / float(sample_rate)
-            alpha = rc / (rc + dt)
-            for ch in range(2):
-                out_ch = np.empty(chunk.shape[1], dtype=np.float32)
-                prev_y = 0.0
-                prev_x = float(chunk[ch, 0])
-                out_ch[0] = prev_x
-                for n in range(1, chunk.shape[1]):
-                    x_n = float(chunk[ch, n])
-                    prev_y = alpha * (prev_y + x_n - prev_x)
-                    out_ch[n] = prev_y
-                    prev_x = x_n
-                stereo[ch, start:end] = out_ch
+            if mode == "hp":
+                alpha = rc / (rc + dt)
+                for ch in range(2):
+                    out_ch = np.empty(chunk.shape[1], dtype=np.float32)
+                    prev_y = 0.0
+                    prev_x = float(chunk[ch, 0])
+                    out_ch[0] = prev_x
+                    for n in range(1, chunk.shape[1]):
+                        x_n = float(chunk[ch, n])
+                        prev_y = alpha * (prev_y + x_n - prev_x)
+                        out_ch[n] = prev_y
+                        prev_x = x_n
+                    stereo[ch, start:end] = out_ch
+            else:
+                alpha = dt / (rc + dt)
+                for ch in range(2):
+                    out_ch = np.empty(chunk.shape[1], dtype=np.float32)
+                    prev_y = float(chunk[ch, 0])
+                    out_ch[0] = prev_y
+                    for n in range(1, chunk.shape[1]):
+                        prev_y = prev_y + alpha * (float(chunk[ch, n]) - prev_y)
+                        out_ch[n] = prev_y
+                    stereo[ch, start:end] = out_ch
 
     return stereo
+
+
+def apply_progressive_highpass(
+    audio: np.ndarray,
+    sample_rate: int,
+    start_cutoff_hz: float = 900.0,
+    end_cutoff_hz: float = 30.0,
+    num_slices: int = 16,
+) -> np.ndarray:
+    """Aplica un barrido paso-alto progresivo de `start_cutoff_hz` a `end_cutoff_hz`."""
+    return _apply_progressive_filter(
+        audio, sample_rate, start_cutoff_hz, end_cutoff_hz, num_slices, mode="hp"
+    )
+
+
+def apply_progressive_lowpass(
+    audio: np.ndarray,
+    sample_rate: int,
+    start_cutoff_hz: float = 16000.0,
+    end_cutoff_hz: float = 350.0,
+    num_slices: int = 16,
+) -> np.ndarray:
+    """Aplica un barrido paso-bajo progresivo para retirar suavemente agudos salientes."""
+    return _apply_progressive_filter(
+        audio, sample_rate, start_cutoff_hz, end_cutoff_hz, num_slices, mode="lp"
+    )
+
+
+def compute_vocal_ducking_envelope(
+    vocals_audio: np.ndarray,
+    sample_rate: int,
+    depth: float = 0.58,
+) -> np.ndarray:
+    """Genera una envolvente [1.0 - depth, 1.0] que atenúa B cuando canta A."""
+    stereo = _ensure_stereo(vocals_audio)
+    length = stereo.shape[1]
+    if length == 0:
+        return np.empty(0, dtype=np.float32)
+
+    mono_abs = np.mean(np.abs(stereo), axis=0)
+    win = max(1, int(0.08 * sample_rate))
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    smooth_env = np.convolve(mono_abs, kernel, mode="same")
+    peak = float(np.max(smooth_env)) if smooth_env.size > 0 else 0.0
+    if peak <= 1e-6:
+        return np.ones(length, dtype=np.float32)
+
+    norm_env = np.clip(smooth_env / peak, 0.0, 1.0)
+    return (1.0 - depth * norm_env).astype(np.float32)
+
+
+def synthesize_noise_sweep(
+    length: int,
+    sample_rate: int,
+    rising: bool = True,
+    level: float = 0.04,
+) -> np.ndarray:
+    """Sintetiza un riser o downlifter sutil de ruido filtrado para pegar el drop."""
+    if length <= 16:
+        return np.zeros((2, max(0, length)), dtype=np.float32)
+
+    rng = np.random.default_rng(1234)
+    white = rng.normal(0.0, 1.0, size=(2, length)).astype(np.float32)
+    if rising:
+        filtered = apply_progressive_highpass(
+            white, sample_rate, start_cutoff_hz=300.0, end_cutoff_hz=4500.0, num_slices=8
+        )
+        env = np.linspace(0.0, level, length, dtype=np.float32) ** 1.8
+    else:
+        filtered = apply_progressive_lowpass(
+            white, sample_rate, start_cutoff_hz=5000.0, end_cutoff_hz=250.0, num_slices=8
+        )
+        env = np.linspace(level, 0.0, length, dtype=np.float32) ** 1.5
+    return (filtered * env).astype(np.float32)
+
+
+def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.18) -> float:
+    """Calcula ganancia de nivelación automática (±6 dB) para igualar energía entre pistas."""
+    full = stems["vocals"] + stems["drums"] + stems["bass"] + stems["other"]
+    rms = stem_rms(full)
+    if rms <= 1e-6:
+        return 1.0
+    gain = target_rms / rms
+    return float(np.clip(gain, 0.5, 2.0))
+
+
+def snap_to_nearest_downbeat(
+    target_sample: int,
+    sample_rate: int,
+    downbeat_grid: list[float],
+    min_sample: int,
+    max_sample: int,
+) -> int:
+    """Ajusta un punto de mezcla al downbeat más cercano dentro de los límites."""
+    if not downbeat_grid or max_sample <= min_sample:
+        return max(min_sample, min(max_sample, target_sample))
+    candidates = [
+        int(sec * sample_rate)
+        for sec in downbeat_grid
+        if min_sample <= int(sec * sample_rate) <= max_sample
+    ]
+    if not candidates:
+        return max(min_sample, min(max_sample, target_sample))
+    return min(candidates, key=lambda idx: abs(idx - target_sample))
+
+
+def align_beat_transient(
+    drums_audio: np.ndarray,
+    entry_idx: int,
+    sample_rate: int,
+    search_ms: int = 80,
+) -> int:
+    """Alinea `entry_idx` al pico transiente del bombo más cercano dentro de ±search_ms."""
+    total = drums_audio.shape[1]
+    radius = int((search_ms / 1000.0) * sample_rate)
+    start = max(0, entry_idx - radius)
+    end = min(total, entry_idx + radius)
+    if end <= start + 8:
+        return entry_idx
+    mono = np.mean(np.abs(drums_audio[:, start:end]), axis=0)
+    peak_offset = int(np.argmax(mono))
+    return start + peak_offset
 
 
 def apply_vocal_reverb_echo(audio: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -335,43 +474,55 @@ def render_transition_window(
 ) -> np.ndarray:
     """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
-        # Pro Echo-Out + Tension Stutter Build (4 compases) + Drop limpio de B con cola reverb
+        # Festival Echo-Freeze + Washout HPF + Snare Stutter + Noise Riser -> Drop Impact
         bars = 4
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
 
         drums_a = _build_stutter_riser(stems_a["drums"][:, :win_len], bar_samples)
-        drums_a *= _linear_fade(win_len, 1.0, 0.95)
+        drums_a = apply_progressive_highpass(
+            drums_a, sample_rate, start_cutoff_hz=40.0, end_cutoff_hz=700.0, num_slices=8
+        )
+        drums_a *= _linear_fade(win_len, 1.0, 0.90)
 
         echo_vox_other = apply_vocal_reverb_echo(
             stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len],
             sample_rate,
         )
-        echo_vox_other *= _linear_fade(win_len, 0.95, 0.20)
+        echo_vox_other = apply_progressive_highpass(
+            echo_vox_other, sample_rate, start_cutoff_hz=120.0, end_cutoff_hz=1400.0, num_slices=8
+        )
+        echo_vox_other *= _linear_fade(win_len, 1.0, 0.25)
         bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(win_len, win_len // 2)
 
         b_tease_full = stems_b["drums"][:, :win_len] + stems_b["other"][:, :win_len]
         b_tease = apply_progressive_highpass(
             b_tease_full,
             sample_rate,
-            start_cutoff_hz=1800.0,
-            end_cutoff_hz=350.0,
+            start_cutoff_hz=2000.0,
+            end_cutoff_hz=380.0,
             num_slices=8,
         )
         tease_env = np.zeros(win_len, dtype=np.float32)
         tease_start = win_len // 2
-        tease_env[tease_start:] = _linear_fade(win_len - tease_start, 0.0, 0.45)
+        tease_env[tease_start:] = _linear_fade(win_len - tease_start, 0.0, 0.50)
 
-        build_part = drums_a + echo_vox_other + bass_a + (b_tease * tease_env)
+        riser = synthesize_noise_sweep(win_len, sample_rate, rising=True, level=0.05)
+        build_part = drums_a + echo_vox_other + bass_a + (b_tease * tease_env) + riser
 
         tail_start = max(0, win_len - bar_samples)
         tail_source = apply_vocal_reverb_echo(
-            stems_a["vocals"][:, tail_start:win_len],
+            stems_a["vocals"][:, tail_start:win_len] + stems_a["other"][:, tail_start:win_len],
             sample_rate,
         )
         tail_pad = np.zeros((2, b_len), dtype=np.float32)
         t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.45, 0.0)
+        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.42, 0.0)
+        downlifter = synthesize_noise_sweep(
+            min(bar_samples * 2, b_len), sample_rate, rising=False, level=0.045
+        )
+        down_pad = np.zeros((2, b_len), dtype=np.float32)
+        down_pad[:, :downlifter.shape[1]] = downlifter
 
         drop_b = (
             stems_b["vocals"][:, :b_len]
@@ -379,6 +530,7 @@ def render_transition_window(
             + stems_b["bass"][:, :b_len]
             + stems_b["other"][:, :b_len]
             + tail_pad
+            + down_pad
         )
         return np.concatenate([build_part, drop_b], axis=1)
 
@@ -388,52 +540,81 @@ def render_transition_window(
     len_b = min(window_len, stems_b["drums"].shape[1])
     mix_len = min(len_a, len_b)
     fade_out_eq, fade_in_eq = _equal_power_fades(mix_len)
+    duck_b_by_vox_a = compute_vocal_ducking_envelope(
+        stems_a["vocals"][:, :mix_len], sample_rate, depth=0.55
+    )
 
     if strategy == TransitionStrategy.ACAPELLA_OUT:
-        # Mashup DJ: Acapella de A cabalga sobre el beat de B con ducking en melodía de B
+        # Pro Mashup: Acapella de A sobre beat de B con X-filter y ducking reactivo
         mid = mix_len // 2
         vocals_a = apply_vocal_reverb_echo(stems_a["vocals"][:, :mix_len], sample_rate)
         vox_a_env = np.ones(mix_len, dtype=np.float32)
-        vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.12)
+        vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.14)
         vocals_a *= vox_a_env
 
         drums_a = stems_a["drums"][:, :mix_len] * fade_out_eq
-        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 0.85, 0.0)
-        bass_a = stems_a["bass"][:, :mix_len] * _smooth_step_mask(mix_len, mid)
+        other_a = apply_progressive_lowpass(
+            stems_a["other"][:, :mix_len],
+            sample_rate,
+            start_cutoff_hz=15000.0,
+            end_cutoff_hz=350.0,
+            num_slices=16,
+        ) * _linear_fade(mix_len, 0.90, 0.0)
+        bass_a = stems_a["bass"][:, :mix_len] * _smooth_step_mask(mix_len, mid, ramp_samples=1024)
 
         drums_b = apply_progressive_highpass(
             stems_b["drums"][:, :mix_len],
             sample_rate,
-            start_cutoff_hz=550.0,
+            start_cutoff_hz=650.0,
             end_cutoff_hz=30.0,
             num_slices=16,
         ) * fade_in_eq
 
-        bass_b = stems_b["bass"][:, :mix_len] * (1.0 - _smooth_step_mask(mix_len, mid))
-        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.25, 0.95)
+        bass_b = stems_b["bass"][:, :mix_len] * (
+            1.0 - _smooth_step_mask(mix_len, mid, ramp_samples=1024)
+        )
+        other_b = (
+            stems_b["other"][:, :mix_len]
+            * _linear_fade(mix_len, 0.25, 0.95)
+            * duck_b_by_vox_a
+        )
         vox_b_env = np.zeros(mix_len, dtype=np.float32)
         vox_b_start = int(mix_len * 0.65)
         vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 0.95)
-        vocals_b = stems_b["vocals"][:, :mix_len] * vox_b_env
+        vocals_b = stems_b["vocals"][:, :mix_len] * vox_b_env * duck_b_by_vox_a
 
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
-    # Estrategia 1: Pro Bass Swap + Equal-Power EQ Blend (16 compases, swap en compás 13)
+    # Estrategia 1: Complementary X-Filter EQ Blend + Bass Swap en compás 13
     swap_point = max(1, int(mix_len * 0.75))
     bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=1024)
     bass_mask_b = 1.0 - bass_mask_a
 
+    drums_a_filt = apply_progressive_lowpass(
+        stems_a["drums"][:, :mix_len],
+        sample_rate,
+        start_cutoff_hz=16000.0,
+        end_cutoff_hz=450.0,
+        num_slices=16,
+    )
+    other_a_filt = apply_progressive_lowpass(
+        stems_a["other"][:, :mix_len],
+        sample_rate,
+        start_cutoff_hz=15000.0,
+        end_cutoff_hz=350.0,
+        num_slices=16,
+    )
     drums_b_filt = apply_progressive_highpass(
         stems_b["drums"][:, :mix_len],
         sample_rate,
-        start_cutoff_hz=750.0,
+        start_cutoff_hz=800.0,
         end_cutoff_hz=30.0,
         num_slices=16,
     )
     other_b_filt = apply_progressive_highpass(
         stems_b["other"][:, :mix_len],
         sample_rate,
-        start_cutoff_hz=600.0,
+        start_cutoff_hz=650.0,
         end_cutoff_hz=35.0,
         num_slices=16,
     )
@@ -443,15 +624,15 @@ def render_transition_window(
     vox_b_env[swap_point:] = _linear_fade(mix_len - swap_point, 0.0, 1.0)
 
     mix_a = (
-        stems_a["drums"][:, :mix_len] * fade_out_eq
-        + stems_a["other"][:, :mix_len] * fade_out_eq
+        drums_a_filt * fade_out_eq
+        + other_a_filt * fade_out_eq
         + stems_a["vocals"][:, :mix_len] * vox_a_fade
         + stems_a["bass"][:, :mix_len] * bass_mask_a
     )
     mix_b = (
         drums_b_filt * fade_in_eq
-        + other_b_filt * fade_in_eq
-        + stems_b["vocals"][:, :mix_len] * vox_b_env
+        + other_b_filt * fade_in_eq * duck_b_by_vox_a
+        + stems_b["vocals"][:, :mix_len] * vox_b_env * duck_b_by_vox_a
         + stems_b["bass"][:, :mix_len] * bass_mask_b
     )
     return mix_a + mix_b
@@ -521,6 +702,9 @@ class StemMixer:
                     f"La pista '{step.track.file_name}' no tiene stems separados en caché."
                 )
             stems, sr = self._load_stems_from_cache(rec)
+            gain = compute_loudness_gain(stems)
+            if abs(gain - 1.0) >= 0.02:
+                stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
             loaded.append((step, stems, sr))
 
         master_sr = loaded[0][2]
@@ -603,12 +787,19 @@ class StemMixer:
                 trans_samples = bar_samples * trans_bars
 
                 outro_sample = int(track_a.outro_start_sec * master_sr)
-                outro_start_idx = max(prev_offset, min(a_len - trans_samples, outro_sample))
+                outro_start_idx = snap_to_nearest_downbeat(
+                    outro_sample,
+                    master_sr,
+                    track_a.downbeat_grid,
+                    min_sample=prev_offset,
+                    max_sample=max(prev_offset, a_len - trans_samples),
+                )
                 if outro_start_idx > prev_offset:
                     body_slice = self._slice_stems(stems_a, prev_offset, outro_start_idx)
                     append_segment(self._sum_stems(body_slice), track_a)
 
                 b_entry = find_first_active_beat_sample(stems_b_adj, master_sr, track_b)
+                b_entry = align_beat_transient(stems_b_adj["drums"], b_entry, master_sr)
                 b_len = stems_b_adj["drums"].shape[1]
                 if b_entry + trans_samples > b_len:
                     b_entry = max(0, b_len - trans_samples)

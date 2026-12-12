@@ -9,13 +9,18 @@ import numpy as np
 from src.db import TrackMetadata
 from src.mixer import (
     TransitionStrategy,
+    align_beat_transient,
     apply_progressive_highpass,
+    apply_progressive_lowpass,
     apply_vocal_reverb_echo,
     choose_transition_strategy,
     compute_beatmatch_rate,
+    compute_loudness_gain,
+    compute_vocal_ducking_envelope,
     find_first_active_beat_sample,
     render_transition_window,
     soft_limit_master,
+    synthesize_noise_sweep,
 )
 from src.sequencer import TransitionEdge
 
@@ -125,6 +130,31 @@ class TestMixer(unittest.TestCase):
         track = _track(1)
         idx = find_first_active_beat_sample(stems, sr, track)
         self.assertGreaterEqual(idx, sr * 1)
+
+    def test_pro_dj_dsp_helpers(self) -> None:
+        sr = 8000
+        audio = np.random.default_rng(7).normal(0, 0.2, size=(2, 4000)).astype(np.float32)
+        lpf = apply_progressive_lowpass(audio, sr, num_slices=8)
+        self.assertEqual(lpf.shape, audio.shape)
+
+        vox = np.zeros((2, 4000), dtype=np.float32)
+        vox[:, 1000:2000] = 0.8
+        duck = compute_vocal_ducking_envelope(vox, sr, depth=0.5)
+        self.assertEqual(len(duck), 4000)
+        self.assertLess(float(np.mean(duck[1200:1800])), 0.7)
+
+        sweep = synthesize_noise_sweep(2000, sr, rising=True, level=0.05)
+        self.assertEqual(sweep.shape, (2, 2000))
+
+        stems = {
+            name: np.ones((2, 1000), dtype=np.float32) * 0.02
+            for name in ("vocals", "drums", "bass", "other")
+        }
+        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 2.0)
+
+        drums = np.zeros((2, 2000), dtype=np.float32)
+        drums[:, 1050] = 0.9
+        self.assertEqual(align_beat_transient(drums, 1000, sr, search_ms=80), 1050)
 
 
 if __name__ == "__main__":
