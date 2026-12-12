@@ -63,6 +63,26 @@ def peak_normalize_audio(
     return (arr * gain).astype(np.float32)
 
 
+def normalize_stems_jointly(
+    stems: dict[str, np.ndarray],
+    target_peak_db: float = STEM_TARGET_PEAK_DB,
+) -> dict[str, np.ndarray]:
+    """Normaliza los 4 stems con una ganancia compartida preservando el balance original."""
+    arrays = {name: np.asarray(audio, dtype=np.float32) for name, audio in stems.items()}
+    peaks = [float(np.max(np.abs(a))) for a in arrays.values() if a.size > 0]
+    if arrays:
+        min_len = min(a.shape[-1] for a in arrays.values())
+        mix_sum = sum(a[..., :min_len] for a in arrays.values())
+        peaks.append(float(np.max(np.abs(mix_sum))))
+    max_peak = max(peaks) if peaks else 0.0
+    if max_peak <= 1e-9:
+        return arrays
+
+    target_linear = float(10.0 ** (target_peak_db / 20.0))
+    gain = target_linear / max_peak
+    return {name: (audio * gain).astype(np.float32) for name, audio in arrays.items()}
+
+
 def stems_exist_on_disk(record: StemCacheRecord | None) -> bool:
     """Verifica que el registro exista y los 4 archivos WAV estén presentes en disco."""
     if record is None:
@@ -198,11 +218,11 @@ class StemSeparator:
         if missing:
             raise RuntimeError(f"El modelo {self.model_name} no generó los stems: {missing}")
 
+        normalized_stems = normalize_stems_jointly(raw_stems, self.target_peak_db)
         stem_paths: dict[str, Path] = {}
         for stem_name in STEM_NAMES:
-            normalized = peak_normalize_audio(raw_stems[stem_name], self.target_peak_db)
             out_path = track_cache_dir / f"{stem_name}.wav"
-            self._write_stem_wav(out_path, normalized, stem_sr)
+            self._write_stem_wav(out_path, normalized_stems[stem_name], stem_sr)
             stem_paths[stem_name] = out_path
 
         record = StemCacheRecord(
