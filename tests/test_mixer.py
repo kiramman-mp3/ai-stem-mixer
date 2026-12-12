@@ -21,6 +21,7 @@ from src.mixer import (
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
+    phase_lock_b_entry,
     render_transition_window,
     soft_limit_master,
     synthesize_noise_sweep,
@@ -169,7 +170,7 @@ class TestMixer(unittest.TestCase):
             name: np.ones((2, 1000), dtype=np.float32) * 0.02
             for name in ("vocals", "drums", "bass", "other")
         }
-        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 1.35)
+        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 1.25)
 
         drums = np.zeros((2, 2000), dtype=np.float32)
         drums[:, 1050] = 0.9
@@ -195,6 +196,13 @@ class TestMixer(unittest.TestCase):
         cue_out = find_highlight_cue_out(stems, sr, track, prev_offset=cue_in, trans_samples=sr * 8)
         self.assertGreaterEqual(cue_out, sr * 48)
         self.assertLessEqual(cue_out, sr * 68)
+
+        d_a = np.zeros((2, sr * 6), dtype=np.float32)
+        d_b = np.zeros((2, sr * 10), dtype=np.float32)
+        d_a[:, 0] = 0.9
+        d_b[:, sr * 2 + 40] = 0.9  # 40ms desplazado respecto a sr*2
+        locked = phase_lock_b_entry(d_a, d_b, sr * 2, sr, max_shift_ms=100)
+        self.assertAlmostEqual(locked, sr * 2 + 40, delta=10)
 
 
 if __name__ == "__main__":

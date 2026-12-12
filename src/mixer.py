@@ -149,7 +149,7 @@ def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
 
 
 def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.ndarray:
-    """Ajusta el tempo sin alterar tono (`pyrubberband` o fallback `librosa`)."""
+    """Ajusta el tempo (`pyrubberband` o resampling limpio tipo CDJ sin artefactos STFT)."""
     stereo = _ensure_stereo(audio)
     if abs(rate - 1.0) < 1e-4 or stereo.shape[1] == 0:
         return stereo
@@ -161,19 +161,16 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
             stretched = pyrb.time_stretch(stereo.T, sample_rate, rate)
             return _ensure_stereo(stretched.T)
         except Exception as exc:
-            logger.warning("pyrubberband falló (%s), usando librosa fallback.", exc)
+            logger.warning("pyrubberband falló (%s), usando resampling limpio.", exc)
 
-    try:
-        import librosa
-
-        left = librosa.effects.time_stretch(stereo[0], rate=rate)
-        right = librosa.effects.time_stretch(stereo[1], rate=rate)
-        min_len = min(len(left), len(right))
-        return np.vstack([left[:min_len], right[:min_len]]).astype(np.float32)
-    except ImportError as exc:
-        raise RuntimeError(
-            "Se requiere 'rubberband' o 'librosa' para time-stretching sin alterar el tono."
-        ) from exc
+    # Resampling lineal de alta precisión (como pitch fader de CDJ/tornamesa: 0 artefactos)
+    n_in = stereo.shape[1]
+    n_out = max(1, int(round(n_in / rate)))
+    x_old = np.arange(n_in, dtype=np.float64)
+    x_new = np.linspace(0.0, n_in - 1, n_out, dtype=np.float64)
+    left = np.interp(x_new, x_old, stereo[0]).astype(np.float32)
+    right = np.interp(x_new, x_old, stereo[1]).astype(np.float32)
+    return np.vstack([left, right])
 
 
 def _apply_progressive_filter(
@@ -324,7 +321,7 @@ def synthesize_noise_sweep(
     return (filtered * env).astype(np.float32)
 
 
-def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.15) -> float:
+def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.12) -> float:
     """Calcula ganancia de nivelación controlada sobre el cuerpo activo de la pista."""
     full = stems["vocals"] + stems["drums"] + stems["bass"] + stems["other"]
     total = full.shape[1]
@@ -333,7 +330,40 @@ def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.15
     if rms <= 1e-6:
         return 1.0
     gain = target_rms / rms
-    return float(np.clip(gain, 0.72, 1.35))
+    return float(np.clip(gain, 0.65, 1.25))
+
+
+def phase_lock_b_entry(
+    drums_a: np.ndarray,
+    drums_b: np.ndarray,
+    b_entry: int,
+    sample_rate: int,
+    max_shift_ms: int = 160,
+) -> int:
+    """Sincroniza el bombo de B con el de A mediante correlación cruzada de envolvente."""
+    win_len = min(drums_a.shape[1], sample_rate * 4)
+    radius = int((max_shift_ms / 1000.0) * sample_rate)
+    if win_len < 512 or b_entry + win_len + radius >= drums_b.shape[1]:
+        return b_entry
+
+    step = max(1, sample_rate // 200)  # ~5 ms resolución
+    env_a = np.mean(np.abs(drums_a[:, :win_len]), axis=0)[::step]
+    start_b = max(0, b_entry - radius)
+    end_b = min(drums_b.shape[1], b_entry + win_len + radius)
+    env_b = np.mean(np.abs(drums_b[:, start_b:end_b]), axis=0)[::step]
+    if len(env_b) <= len(env_a):
+        return b_entry
+
+    best_lag = 0
+    best_corr = -1.0
+    max_lags = len(env_b) - len(env_a)
+    for lag in range(max_lags + 1):
+        corr = float(np.dot(env_a, env_b[lag:lag + len(env_a)]))
+        if corr > best_corr:
+            best_corr = corr
+            best_lag = lag
+
+    return start_b + best_lag * step
 
 
 def snap_to_nearest_downbeat(
@@ -616,28 +646,25 @@ def render_transition_window(
 ) -> np.ndarray:
     """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
-        # Echo Out / Reverb Freeze sincronizado al BPM -> Golpe 1 de B con cola
-        bars = 4
+        # Echo Out rápido (2 compases) -> Golpe 1 de B con cola reverb limpia
+        bars = 2
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
 
-        drums_a = stems_a["drums"][:, :win_len] * _linear_fade(win_len, 1.0, 0.25)
+        drums_a = stems_a["drums"][:, :win_len] * _linear_fade(win_len, 1.0, 0.0)
         bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(
-            win_len, int(win_len * 0.65), ramp_samples=1024
+            win_len, int(win_len * 0.50), ramp_samples=512
         )
         echo_vox_other = apply_vocal_reverb_echo(
             stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len],
             sample_rate,
             bpm=bpm_a,
         )
-        echo_vox_other = apply_progressive_highpass(
-            echo_vox_other, sample_rate, start_cutoff_hz=80.0, end_cutoff_hz=650.0, num_slices=8
-        )
-        echo_vox_other *= _linear_fade(win_len, 1.0, 0.35)
+        echo_vox_other *= _linear_fade(win_len, 1.0, 0.20)
 
         build_part = drums_a + bass_a + echo_vox_other
 
-        tail_start = max(0, win_len - bar_samples)
+        tail_start = max(0, win_len - max(1, bar_samples // 2))
         tail_source = apply_vocal_reverb_echo(
             stems_a["vocals"][:, tail_start:win_len] + stems_a["other"][:, tail_start:win_len],
             sample_rate,
@@ -645,7 +672,7 @@ def render_transition_window(
         )
         tail_pad = np.zeros((2, b_len), dtype=np.float32)
         t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.42, 0.0)
+        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.35, 0.0)
 
         drop_b = (
             stems_b["vocals"][:, :b_len]
@@ -656,7 +683,7 @@ def render_transition_window(
         )
         return np.concatenate([build_part, drop_b], axis=1)
 
-    bars = 8
+    bars = 4
     window_len = max(16, bar_samples * bars)
     len_a = min(window_len, stems_a["drums"].shape[1])
     len_b = min(window_len, stems_b["drums"].shape[1])
@@ -963,7 +990,7 @@ class StemMixer:
                 if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
                     stretch_rate = 1.0
 
-                trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 8
+                trans_bars = 2 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 4
                 trans_samples = bar_samples * trans_bars
 
                 outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
@@ -974,7 +1001,12 @@ class StemMixer:
                 # Mantener el cuerpo de B en 1.0x nativo; estirar SOLO la ventana de cruce
                 b_len = stems_b["drums"].shape[1]
                 b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
-                b_entry = cue_in_b_raw
+                b_entry = phase_lock_b_entry(
+                    stems_a["drums"][:, outro_start_idx:outro_start_idx + trans_samples],
+                    stems_b["drums"],
+                    cue_in_b_raw,
+                    master_sr,
+                )
                 if b_entry + b_src_samples > b_len:
                     b_entry = max(0, b_len - b_src_samples)
 
