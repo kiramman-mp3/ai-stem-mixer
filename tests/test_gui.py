@@ -114,6 +114,16 @@ class TestGUIHelpers(unittest.TestCase):
             info = sf.info(str(dst_wav))
             self.assertAlmostEqual(info.duration, 2.5, places=2)
 
+    def test_sample_system_metrics_structure(self) -> None:
+        from src.nn_monitor import sample_system_metrics
+
+        m = sample_system_metrics()
+        self.assertIn("cpu_pct", m)
+        self.assertIn("ram_pct", m)
+        self.assertIn("gpu_pct", m)
+        self.assertGreaterEqual(m["cpu_pct"], 0.0)
+        self.assertGreaterEqual(m["ram_pct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

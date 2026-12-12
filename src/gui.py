@@ -21,7 +21,8 @@ from src.config import (
     DEFAULT_STEMS_CACHE_DIR,
 )
 from src.db import DatabaseManager, TrackMetadata
-from src.mixer import MixRenderResult, StemMixer, TimelineSegment
+from src.mixer import MixRenderResult, StemMixer, TimelineSegment, TransitionStrategy
+from src.nn_monitor import NeuralNetworkMonitorWindow
 from src.separator import StemSeparator, select_compute_device, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer, SequencedStep
 
@@ -128,6 +129,13 @@ class StemMixerGUI:
         self._play_started_at = 0.0
         self._is_scrubbing = False
         self._busy = False
+        self._nn_window: NeuralNetworkMonitorWindow | None = None
+        self._current_stem_levels: dict[str, float] = {
+            "vocals": 0.0,
+            "drums": 0.0,
+            "bass": 0.0,
+            "other": 0.0,
+        }
 
         self.folder_var = tk.StringVar(value=str(Path.cwd() / "music_test"))
         self.device_var = tk.StringVar(value="auto")
@@ -371,6 +379,13 @@ class StemMixerGUI:
         )
         device_menu.pack(side=tk.RIGHT)
         device_menu.bind("<<ComboboxSelected>>", lambda _e: self._refresh_library_and_nn())
+
+        self._make_btn(
+            nn_header,
+            "Gráficos Red Neuronal",
+            self._open_nn_monitor,
+            "#0f766e",
+        ).pack(side=tk.RIGHT, padx=(0, 6))
 
         tk.Label(
             nn_card,
@@ -767,12 +782,61 @@ class StemMixerGUI:
             seg_dur = max(seg.end_sec - seg.start_sec, 0.001)
             pct = ((elapsed - seg.start_sec) / seg_dur) * 100.0
             self.trans_progress["value"] = max(0.0, min(100.0, pct))
+            progress = max(0.0, min(1.0, (elapsed - seg.start_sec) / seg_dur))
+            if seg.strategy == TransitionStrategy.ACAPELLA_OUT:
+                self._current_stem_levels = {
+                    "vocals": 0.92 - 0.3 * progress,
+                    "drums": 0.65 + 0.25 * progress,
+                    "bass": 0.35 + 0.55 * progress,
+                    "other": 0.30 + 0.45 * progress,
+                }
+            elif seg.strategy == TransitionStrategy.DRUM_ROLL_CUT:
+                self._current_stem_levels = {
+                    "vocals": 0.25 if progress < 0.5 else 0.85,
+                    "drums": 0.95,
+                    "bass": 0.10 if progress < 0.5 else 0.90,
+                    "other": 0.30 if progress < 0.5 else 0.80,
+                }
+            else:
+                self._current_stem_levels = {
+                    "vocals": 0.55,
+                    "drums": 0.88,
+                    "bass": 0.82 if progress > 0.7 else 0.68,
+                    "other": 0.74,
+                }
         else:
             next_track = self._next_track_after(seg.track_a)
             self._set_deck_b(next_track)
             self.bridge_badge_var.set("REPRODUCIENDO DECK A")
             self.bridge_badge_lbl.configure(fg=ACCENT_A)
             self.trans_progress["value"] = 0
+            self._current_stem_levels = {
+                "vocals": 0.72,
+                "drums": 0.85,
+                "bass": 0.78,
+                "other": 0.70,
+            }
+
+    def _open_nn_monitor(self) -> None:
+        if self._nn_window is not None and self._nn_window.winfo_exists():
+            self._nn_window.lift()
+            self._nn_window.focus_force()
+            return
+        self._nn_window = NeuralNetworkMonitorWindow(self.root, self._get_nn_monitor_state)
+
+    def _get_nn_monitor_state(self) -> dict[str, Any]:
+        preferred = None if self.device_var.get() == "auto" else self.device_var.get()
+        snap = get_neural_net_snapshot(self.db, self.model_name, preferred)
+        return {
+            "model": snap["model"],
+            "device": snap["device"],
+            "total": snap["total_tracks"],
+            "cached": snap["cached_stems"],
+            "status": self.nn_status_var.get(),
+            "busy": self._busy,
+            "playing": self._is_playing,
+            "stem_levels": dict(self._current_stem_levels),
+        }
 
     def _next_track_after(self, current: TrackMetadata) -> TrackMetadata | None:
         for idx, step in enumerate(self._plan):
