@@ -21,6 +21,7 @@ from src.mixer import (
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
+    fit_stem_gains,
     phase_lock_b_entry,
     render_transition_window,
     soft_limit_master,
@@ -203,6 +204,19 @@ class TestMixer(unittest.TestCase):
         d_b[:, sr * 2 + 40] = 0.9  # 40ms desplazado respecto a sr*2
         locked = phase_lock_b_entry(d_a, d_b, sr * 2, sr, max_shift_ms=100)
         self.assertAlmostEqual(locked, sr * 2 + 40, delta=10)
+
+    def test_fit_stem_gains_recovers_original_balance(self) -> None:
+        rng = np.random.default_rng(99)
+        n = 4096
+        base = {
+            k: rng.normal(0, 0.1, size=(2, n)).astype(np.float32)
+            for k in ("vocals", "drums", "bass", "other")
+        }
+        true_gains = {"vocals": 1.3, "drums": 1.5, "bass": 0.6, "other": 0.9}
+        orig = sum(base[k] * true_gains[k] for k in true_gains)
+        fitted = fit_stem_gains(base, orig)
+        for k, expected in true_gains.items():
+            self.assertAlmostEqual(fitted[k], expected, places=2)
 
 
 if __name__ == "__main__":
