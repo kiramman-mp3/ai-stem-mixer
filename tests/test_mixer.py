@@ -72,9 +72,10 @@ class TestMixer(unittest.TestCase):
             TransitionStrategy.ACAPELLA_OUT,
         )
 
-        clash_edge = TransitionEdge(1, 2, 40.0, 0.12, False, 5.0, False)
+        clash_edge = TransitionEdge(1, 2, 40.0, 0.33, False, 5.0, False)
+        t_b_clash = _track(2, bpm=165.0, v_in=0.1)
         self.assertEqual(
-            choose_transition_strategy(t_a, t_b, clash_edge),
+            choose_transition_strategy(t_a, t_b_clash, clash_edge),
             TransitionStrategy.DRUM_ROLL_CUT,
         )
 

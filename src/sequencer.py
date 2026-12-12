@@ -75,7 +75,10 @@ def bpm_transition_cost(
     if bpm_a <= 0.0 or bpm_b <= 0.0:
         return 100.0, 1.0, False
 
-    diff_ratio = abs(bpm_b - bpm_a) / bpm_a
+    diff_ratio = min(
+        abs(candidate - bpm_a) / bpm_a
+        for candidate in (bpm_b, bpm_b * 2.0, bpm_b * 0.5)
+    )
     within_limit = diff_ratio <= max_diff_ratio
     if within_limit:
         cost = (diff_ratio / max_diff_ratio) * 2.0
