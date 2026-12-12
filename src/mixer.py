@@ -73,6 +73,14 @@ def compute_beatmatch_rate(bpm_a: float, bpm_b: float) -> float:
     return round(float(best), 4)
 
 
+def is_beatmatchable(bpm_a: float, bpm_b: float, tolerance: float = 0.14) -> bool:
+    """Indica si B puede igualarse a A (directo o half/double-time) dentro de `tolerance`."""
+    if bpm_a <= 0.0 or bpm_b <= 0.0:
+        return False
+    candidates = (bpm_a / bpm_b, bpm_a / (bpm_b * 2.0), bpm_a / (bpm_b * 0.5))
+    return any(abs(r - 1.0) <= tolerance for r in candidates)
+
+
 def stem_rms(audio: np.ndarray) -> float:
     """Calcula el RMS promedio de un stem."""
     if audio.size == 0:
@@ -88,16 +96,16 @@ def choose_transition_strategy(
     full_a_rms: float | None = None,
 ) -> TransitionStrategy:
     """Selecciona la estrategia DJ según armonía, BPM y presencia vocal real."""
-    has_outro_vocals = track_a.vocal_ratio_outro >= 0.30
+    has_outro_vocals = track_a.vocal_ratio_outro >= 0.25
     if vocals_a_rms is not None and full_a_rms is not None and full_a_rms > 1e-6:
-        has_outro_vocals = has_outro_vocals or ((vocals_a_rms / full_a_rms) >= 0.28)
+        has_outro_vocals = has_outro_vocals or ((vocals_a_rms / full_a_rms) >= 0.22)
 
-    beatmatch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-    can_beatmatch = abs(beatmatch_rate - 1.0) <= 0.12
+    can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.14)
 
-    # Si A tiene voz clara en el outro y B es instrumental/beatmatchable: Acapella Mashup
-    if has_outro_vocals and track_b.vocal_ratio_intro <= 0.30 and can_beatmatch:
-        return TransitionStrategy.ACAPELLA_OUT
+    if can_beatmatch:
+        if has_outro_vocals:
+            return TransitionStrategy.ACAPELLA_OUT
+        return TransitionStrategy.BASS_SWAP
 
     if edge is not None and (not edge.harmonic_compatible or not edge.bpm_within_limit):
         return TransitionStrategy.DRUM_ROLL_CUT
@@ -474,41 +482,25 @@ def render_transition_window(
 ) -> np.ndarray:
     """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
-        # Festival Echo-Freeze + Washout HPF + Snare Stutter + Noise Riser -> Drop Impact
+        # Clean Echo-Out + Gentle Filter Wash (4 compases) -> Drop limpio de B con cola reverb
         bars = 4
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
 
-        drums_a = _build_stutter_riser(stems_a["drums"][:, :win_len], bar_samples)
-        drums_a = apply_progressive_highpass(
-            drums_a, sample_rate, start_cutoff_hz=40.0, end_cutoff_hz=700.0, num_slices=8
+        drums_a = stems_a["drums"][:, :win_len] * _linear_fade(win_len, 1.0, 0.25)
+        bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(
+            win_len, int(win_len * 0.65), ramp_samples=1024
         )
-        drums_a *= _linear_fade(win_len, 1.0, 0.90)
-
         echo_vox_other = apply_vocal_reverb_echo(
             stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len],
             sample_rate,
         )
         echo_vox_other = apply_progressive_highpass(
-            echo_vox_other, sample_rate, start_cutoff_hz=120.0, end_cutoff_hz=1400.0, num_slices=8
+            echo_vox_other, sample_rate, start_cutoff_hz=80.0, end_cutoff_hz=650.0, num_slices=8
         )
-        echo_vox_other *= _linear_fade(win_len, 1.0, 0.25)
-        bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(win_len, win_len // 2)
+        echo_vox_other *= _linear_fade(win_len, 1.0, 0.35)
 
-        b_tease_full = stems_b["drums"][:, :win_len] + stems_b["other"][:, :win_len]
-        b_tease = apply_progressive_highpass(
-            b_tease_full,
-            sample_rate,
-            start_cutoff_hz=2000.0,
-            end_cutoff_hz=380.0,
-            num_slices=8,
-        )
-        tease_env = np.zeros(win_len, dtype=np.float32)
-        tease_start = win_len // 2
-        tease_env[tease_start:] = _linear_fade(win_len - tease_start, 0.0, 0.50)
-
-        riser = synthesize_noise_sweep(win_len, sample_rate, rising=True, level=0.05)
-        build_part = drums_a + echo_vox_other + bass_a + (b_tease * tease_env) + riser
+        build_part = drums_a + bass_a + echo_vox_other
 
         tail_start = max(0, win_len - bar_samples)
         tail_source = apply_vocal_reverb_echo(
@@ -517,12 +509,7 @@ def render_transition_window(
         )
         tail_pad = np.zeros((2, b_len), dtype=np.float32)
         t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.42, 0.0)
-        downlifter = synthesize_noise_sweep(
-            min(bar_samples * 2, b_len), sample_rate, rising=False, level=0.045
-        )
-        down_pad = np.zeros((2, b_len), dtype=np.float32)
-        down_pad[:, :downlifter.shape[1]] = downlifter
+        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.45, 0.0)
 
         drop_b = (
             stems_b["vocals"][:, :b_len]
@@ -530,7 +517,6 @@ def render_transition_window(
             + stems_b["bass"][:, :b_len]
             + stems_b["other"][:, :b_len]
             + tail_pad
-            + down_pad
         )
         return np.concatenate([build_part, drop_b], axis=1)
 
@@ -783,15 +769,16 @@ class StemMixer:
                     stems_b_adj = stems_b
                     stretch_rate = 1.0
 
-                trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 16
+                trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 12
                 trans_samples = bar_samples * trans_bars
 
-                outro_sample = int(track_a.outro_start_sec * master_sr)
+                min_outro_sample = max(int(a_len * 0.72), a_len - int(32.0 * master_sr))
+                outro_sample = max(min_outro_sample, int(track_a.outro_start_sec * master_sr))
                 outro_start_idx = snap_to_nearest_downbeat(
                     outro_sample,
                     master_sr,
                     track_a.downbeat_grid,
-                    min_sample=prev_offset,
+                    min_sample=max(prev_offset, min_outro_sample),
                     max_sample=max(prev_offset, a_len - trans_samples),
                 )
                 if outro_start_idx > prev_offset:
