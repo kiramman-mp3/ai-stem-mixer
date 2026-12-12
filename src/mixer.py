@@ -110,7 +110,7 @@ def choose_transition_strategy(
         else track_b.vocal_ratio_intro
     )
 
-    can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.14)
+    can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
 
     if can_beatmatch:
         # Acapella Out solo si A tiene voz clara, B entra más instrumental y no repetimos seguido
@@ -176,63 +176,68 @@ def _apply_progressive_filter(
     num_slices: int,
     mode: str,
 ) -> np.ndarray:
-    """Aplica un barrido paso-alto ('hp') o paso-bajo ('lp') progresivo por bloques."""
+    """Barrido continuo paso-alto ('hp') o paso-bajo ('lp') sin clics con estado `zi`."""
     stereo = _ensure_stereo(audio).copy()
     total_samples = stereo.shape[1]
-    if total_samples < num_slices:
+    effective_slices = max(num_slices, 32)
+    if total_samples < effective_slices:
         return stereo
-
-    try:
-        from pedalboard import HighpassFilter, LowpassFilter, Pedalboard
-        use_pedalboard = True
-    except ImportError:
-        use_pedalboard = False
 
     nyquist_safe = max(25.0, float(sample_rate) * 0.45)
     cutoffs = np.geomspace(
         max(20.0, min(start_cutoff_hz, nyquist_safe)),
         max(20.0, min(end_cutoff_hz, nyquist_safe)),
-        num=num_slices,
+        num=effective_slices,
     )
-    slice_len = total_samples // num_slices
+    slice_len = total_samples // effective_slices
+
+    try:
+        from scipy.signal import butter, sosfilt, sosfilt_zi
+
+        btype = "highpass" if mode == "hp" else "lowpass"
+        sos_init = butter(2, float(cutoffs[0]), btype=btype, fs=sample_rate, output="sos")
+        zi_base = sosfilt_zi(sos_init)
+        zi = np.stack([zi_base * stereo[0, 0], zi_base * stereo[1, 0]], axis=1)
+
+        for idx, cutoff in enumerate(cutoffs):
+            start = idx * slice_len
+            end = total_samples if idx == effective_slices - 1 else (idx + 1) * slice_len
+            sos = butter(2, float(cutoff), btype=btype, fs=sample_rate, output="sos")
+            out_chunk, zi = sosfilt(sos, stereo[:, start:end], axis=1, zi=zi)
+            stereo[:, start:end] = out_chunk.astype(np.float32)
+        return stereo
+    except ImportError:
+        pass
 
     for idx, cutoff in enumerate(cutoffs):
         start = idx * slice_len
-        end = total_samples if idx == num_slices - 1 else (idx + 1) * slice_len
+        end = total_samples if idx == effective_slices - 1 else (idx + 1) * slice_len
         chunk = stereo[:, start:end]
-        if use_pedalboard:
-            filt = (
-                HighpassFilter(cutoff_frequency_hz=float(cutoff))
-                if mode == "hp"
-                else LowpassFilter(cutoff_frequency_hz=float(cutoff))
-            )
-            stereo[:, start:end] = Pedalboard([filt])(chunk, sample_rate)
+        rc = 1.0 / (2.0 * np.pi * float(cutoff))
+        dt = 1.0 / float(sample_rate)
+        if mode == "hp":
+            alpha = rc / (rc + dt)
+            for ch in range(2):
+                out_ch = np.empty(chunk.shape[1], dtype=np.float32)
+                prev_y = 0.0
+                prev_x = float(chunk[ch, 0])
+                out_ch[0] = prev_x
+                for n in range(1, chunk.shape[1]):
+                    x_n = float(chunk[ch, n])
+                    prev_y = alpha * (prev_y + x_n - prev_x)
+                    out_ch[n] = prev_y
+                    prev_x = x_n
+                stereo[ch, start:end] = out_ch
         else:
-            rc = 1.0 / (2.0 * np.pi * float(cutoff))
-            dt = 1.0 / float(sample_rate)
-            if mode == "hp":
-                alpha = rc / (rc + dt)
-                for ch in range(2):
-                    out_ch = np.empty(chunk.shape[1], dtype=np.float32)
-                    prev_y = 0.0
-                    prev_x = float(chunk[ch, 0])
-                    out_ch[0] = prev_x
-                    for n in range(1, chunk.shape[1]):
-                        x_n = float(chunk[ch, n])
-                        prev_y = alpha * (prev_y + x_n - prev_x)
-                        out_ch[n] = prev_y
-                        prev_x = x_n
-                    stereo[ch, start:end] = out_ch
-            else:
-                alpha = dt / (rc + dt)
-                for ch in range(2):
-                    out_ch = np.empty(chunk.shape[1], dtype=np.float32)
-                    prev_y = float(chunk[ch, 0])
-                    out_ch[0] = prev_y
-                    for n in range(1, chunk.shape[1]):
-                        prev_y = prev_y + alpha * (float(chunk[ch, n]) - prev_y)
-                        out_ch[n] = prev_y
-                    stereo[ch, start:end] = out_ch
+            alpha = dt / (rc + dt)
+            for ch in range(2):
+                out_ch = np.empty(chunk.shape[1], dtype=np.float32)
+                prev_y = float(chunk[ch, 0])
+                out_ch[0] = prev_y
+                for n in range(1, chunk.shape[1]):
+                    prev_y = prev_y + alpha * (float(chunk[ch, n]) - prev_y)
+                    out_ch[n] = prev_y
+                stereo[ch, start:end] = out_ch
 
     return stereo
 
@@ -311,14 +316,16 @@ def synthesize_noise_sweep(
     return (filtered * env).astype(np.float32)
 
 
-def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.18) -> float:
-    """Calcula ganancia de nivelación automática (±6 dB) para igualar energía entre pistas."""
+def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.15) -> float:
+    """Calcula ganancia de nivelación controlada sobre el cuerpo activo de la pista."""
     full = stems["vocals"] + stems["drums"] + stems["bass"] + stems["other"]
-    rms = stem_rms(full)
+    total = full.shape[1]
+    mid_slice = full[:, int(total * 0.2):int(total * 0.8)] if total > 100 else full
+    rms = stem_rms(mid_slice)
     if rms <= 1e-6:
         return 1.0
     gain = target_rms / rms
-    return float(np.clip(gain, 0.5, 2.0))
+    return float(np.clip(gain, 0.72, 1.35))
 
 
 def snap_to_nearest_downbeat(
@@ -452,9 +459,9 @@ def apply_vocal_reverb_echo(audio: np.ndarray, sample_rate: int) -> np.ndarray:
 
         board = Pedalboard(
             [
-                HighpassFilter(cutoff_frequency_hz=180.0),
-                Delay(delay_seconds=0.375, feedback=0.38, mix=0.32),
-                Reverb(room_size=0.55, damping=0.55, wet_level=0.30, dry_level=0.88),
+                HighpassFilter(cutoff_frequency_hz=260.0),
+                Delay(delay_seconds=0.375, feedback=0.25, mix=0.18),
+                Reverb(room_size=0.42, damping=0.60, wet_level=0.18, dry_level=0.95),
             ]
         )
         return _ensure_stereo(board(stereo, sample_rate))
@@ -864,13 +871,7 @@ class StemMixer:
                 prev_strategy = strategy
 
                 stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-                if strategy != TransitionStrategy.DRUM_ROLL_CUT and abs(stretch_rate - 1.0) >= 1e-4:
-                    stems_b_adj = {
-                        name: time_stretch_stem(audio, master_sr, stretch_rate)
-                        for name, audio in stems_b.items()
-                    }
-                else:
-                    stems_b_adj = stems_b
+                if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
                     stretch_rate = 1.0
 
                 trans_bars = 4 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 8
@@ -881,13 +882,23 @@ class StemMixer:
                     body_slice = self._slice_stems(stems_a, prev_offset, outro_start_idx)
                     append_segment(self._sum_stems(body_slice), track_a)
 
-                b_entry = find_highlight_cue_in(stems_b_adj, master_sr, track_b)
-                b_len = stems_b_adj["drums"].shape[1]
-                if b_entry + trans_samples > b_len:
-                    b_entry = max(0, b_len - trans_samples)
+                # Mantener el cuerpo de B en 1.0x nativo; estirar SOLO la ventana de cruce
+                b_len = stems_b["drums"].shape[1]
+                b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
+                b_entry = cue_in_b_raw
+                if b_entry + b_src_samples > b_len:
+                    b_entry = max(0, b_len - b_src_samples)
 
                 win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
-                win_b = self._slice_stems(stems_b_adj, b_entry, b_entry + trans_samples)
+                win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+                if abs(stretch_rate - 1.0) >= 1e-4:
+                    win_b = {
+                        name: time_stretch_stem(audio, master_sr, stretch_rate)[:, :trans_samples]
+                        for name, audio in win_b_raw.items()
+                    }
+                else:
+                    win_b = win_b_raw
+
                 transition_audio = render_transition_window(
                     win_a,
                     win_b,
@@ -919,12 +930,11 @@ class StemMixer:
                     )
 
                 extra_b = (
-                    trans_samples
+                    b_src_samples
                     if strategy != TransitionStrategy.DRUM_ROLL_CUT
-                    else min(trans_samples, b_len - b_entry)
+                    else min(b_src_samples, b_len - b_entry)
                 )
                 prev_offset = min(b_len, b_entry + extra_b)
-                loaded[idx + 1] = (step_b, stems_b_adj, master_sr)
 
             _, last_stems, _ = loaded[-1]
             if prev_offset < last_stems["drums"].shape[1]:
@@ -934,7 +944,7 @@ class StemMixer:
                 append_segment(tail, loaded[-1][0].track)
 
         full_mix = np.concatenate(segments, axis=1)
-        mastered = soft_limit_master(full_mix, master_sr, ceiling_db=-0.5)
+        mastered = soft_limit_master(full_mix, master_sr, ceiling_db=-1.0)
 
         out_path = Path(output_path).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
