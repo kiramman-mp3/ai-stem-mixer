@@ -7,7 +7,13 @@ import unittest
 from pathlib import Path
 
 from src.db import DatabaseManager, TrackMetadata
-from src.gui import find_active_segment, format_mmss, get_neural_net_snapshot
+from src.gui import (
+    find_active_segment,
+    find_next_transition_time,
+    format_mmss,
+    get_neural_net_snapshot,
+    slice_wav_from_second,
+)
 from src.mixer import TimelineSegment, TransitionStrategy
 
 
@@ -77,6 +83,36 @@ class TestGUIHelpers(unittest.TestCase):
             self.assertEqual(snap["total_tracks"], 1)
             self.assertEqual(snap["cached_stems"], 0)
             self.assertEqual(snap["pending_stems"], 1)
+
+    def test_find_next_transition_time_and_slice_wav(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        t1 = _track(1, "a.wav")
+        t2 = _track(2, "b.wav")
+        timeline = [
+            TimelineSegment(start_sec=0.0, end_sec=30.0, track_a=t1),
+            TimelineSegment(
+                start_sec=30.0,
+                end_sec=45.0,
+                track_a=t1,
+                track_b=t2,
+                strategy=TransitionStrategy.BASS_SWAP,
+                is_transition=True,
+            ),
+        ]
+        self.assertEqual(find_next_transition_time(timeline, 5.0, lead_in_sec=3.0), 27.0)
+        self.assertIsNone(find_next_transition_time(timeline, 31.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_wav = Path(tmp) / "src.wav"
+            dst_wav = Path(tmp) / "dst.wav"
+            sr = 8000
+            sf.write(str(src_wav), np.zeros((sr * 4, 2), dtype=np.float32), sr, subtype="PCM_24")
+            actual = slice_wav_from_second(src_wav, dst_wav, 1.5)
+            self.assertAlmostEqual(actual, 1.5, places=2)
+            info = sf.info(str(dst_wav))
+            self.assertAlmostEqual(info.duration, 2.5, places=2)
 
 
 if __name__ == "__main__":
