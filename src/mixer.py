@@ -705,7 +705,7 @@ def render_transition_window(
     )
 
     if strategy == TransitionStrategy.STEM_SWAP:
-        # Intercambio suave: drums/other en equal-power, bass swap limpio al centro, voces sin choque
+        # Intercambio suave: equal-power en drums/other y bass swap limpio al centro
         mid = mix_len // 2
         bass_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=max(2048, mix_len // 8))
         bass_mask_b = 1.0 - bass_mask_a
