@@ -153,10 +153,24 @@ def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
 
 
 def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.ndarray:
-    """Ajusta el tempo (`pyrubberband` o resampling limpio tipo CDJ sin artefactos STFT)."""
+    """Ajusta el tempo sin cambiar el tono (Rubber Band vía `pedalboard`, con fallbacks)."""
     stereo = _ensure_stereo(audio)
     if abs(rate - 1.0) < 1e-4 or stereo.shape[1] == 0:
         return stereo
+
+    try:
+        import pedalboard
+
+        stretched = pedalboard.time_stretch(
+            np.ascontiguousarray(stereo, dtype=np.float32),
+            float(sample_rate),
+            stretch_factor=float(rate),
+            high_quality=True,
+            transient_mode="crisp",
+        )
+        return _ensure_stereo(stretched)
+    except Exception as exc:  # pragma: no cover - depende de la build de pedalboard
+        logger.warning("pedalboard.time_stretch no disponible (%s).", exc)
 
     if shutil.which("rubberband") is not None:
         try:
@@ -335,6 +349,26 @@ def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.12
         return 1.0
     gain = target_rms / rms
     return float(np.clip(gain, 0.65, 1.25))
+
+
+def fit_stem_gains(
+    stems: dict[str, np.ndarray],
+    original: np.ndarray,
+    decimate: int = 7,
+) -> dict[str, float]:
+    """Recupera el balance real de la mezcla: ajusta ganancias para que Σ stems ≈ original.
+
+    Los stems se guardaron normalizados por separado, así que su suma directa no suena
+    como la canción original. Se resuelve por mínimos cuadrados.
+    """
+    names = ("vocals", "drums", "bass", "other")
+    n = min(original.shape[1], *(stems[k].shape[1] for k in names))
+    if n < 1024:
+        return {k: 1.0 for k in names}
+    a = np.stack([stems[k][:, :n:decimate].ravel() for k in names], axis=1).astype(np.float64)
+    b = original[:, :n:decimate].ravel().astype(np.float64)
+    gains, *_ = np.linalg.lstsq(a, b, rcond=None)
+    return {k: float(np.clip(g, 0.05, 4.0)) for k, g in zip(names, gains)}
 
 
 def phase_lock_b_entry(
@@ -525,25 +559,26 @@ def soft_limit_master(
     sample_rate: int,
     ceiling_db: float = -0.5,
 ) -> np.ndarray:
-    """Limitador suave en el bus master para evitar clipping en superposiciones."""
+    """Limitador transparente (ganancia unitaria bajo el codo, curva tanh suave en picos)."""
+    del sample_rate
     stereo = _ensure_stereo(audio)
     if stereo.shape[1] == 0:
         return stereo
 
     ceiling_linear = float(10.0 ** (ceiling_db / 20.0))
+    knee = ceiling_linear * 0.75
+    headroom = max(1e-6, ceiling_linear - knee)
 
-    try:
-        from pedalboard import Limiter, Pedalboard
+    mag = np.abs(stereo)
+    above = mag > knee
+    if not np.any(above):
+        return stereo.astype(np.float32)
 
-        board = Pedalboard([Limiter(threshold_db=ceiling_db, release_ms=80.0)])
-        limited = _ensure_stereo(board(stereo, sample_rate))
-        peak = float(np.max(np.abs(limited)))
-        if peak > ceiling_linear:
-            limited = limited * (ceiling_linear / peak)
-        return limited.astype(np.float32)
-    except ImportError:
-        normalized = stereo / ceiling_linear
-        return (np.tanh(normalized) * ceiling_linear).astype(np.float32)
+    out = stereo.copy()
+    excess = (mag[above] - knee) / headroom
+    compressed = knee + headroom * np.tanh(excess)
+    out[above] = np.sign(stereo[above]) * compressed
+    return out.astype(np.float32)
 
 
 def _linear_fade(length: int, start: float, end: float) -> np.ndarray:
@@ -639,6 +674,43 @@ def evaluate_mix_reward(
     return round(float(np.clip(score, 0.0, 1.0)), 4)
 
 
+def _echo_wet(
+    audio: np.ndarray,
+    sample_rate: int,
+    bpm: float,
+    tail_sec: float = 0.0,
+) -> np.ndarray:
+    """Devuelve SOLO la señal húmeda (eco 3/4 sincronizado + reverb), con cola opcional."""
+    stereo = _ensure_stereo(audio)
+    if tail_sec > 0.0:
+        pad = np.zeros((2, int(tail_sec * sample_rate)), dtype=np.float32)
+        stereo = np.concatenate([stereo, pad], axis=1)
+    if stereo.shape[1] == 0:
+        return stereo
+    delay_sec = float(np.clip(0.75 * (60.0 / max(bpm, 60.0)), 0.15, 0.75))
+    try:
+        from pedalboard import Delay, HighpassFilter, Pedalboard, Reverb
+
+        board = Pedalboard(
+            [
+                HighpassFilter(cutoff_frequency_hz=200.0),
+                Delay(delay_seconds=delay_sec, feedback=0.45, mix=1.0),
+                Reverb(room_size=0.5, damping=0.6, wet_level=0.35, dry_level=0.6),
+            ]
+        )
+        return _ensure_stereo(board(stereo, sample_rate))
+    except ImportError:
+        out = np.zeros_like(stereo)
+        d = int(delay_sec * sample_rate)
+        gain = 0.6
+        shift = d
+        while 0 < shift < stereo.shape[1] and gain > 0.02:
+            out[:, shift:] += gain * stereo[:, :-shift]
+            shift += d
+            gain *= 0.45
+        return out
+
+
 def render_transition_window(
     stems_a: dict[str, np.ndarray],
     stems_b: dict[str, np.ndarray],
@@ -655,28 +727,26 @@ def render_transition_window(
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
 
+        # Seco intacto al inicio (sin salto de nivel) y envío de eco que crece hacia el final
         drums_a = stems_a["drums"][:, :win_len] * _linear_fade(win_len, 1.0, 0.0)
         bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(
-            win_len, int(win_len * 0.50), ramp_samples=512
+            win_len, int(win_len * 0.50), ramp_samples=2048
         )
-        echo_vox_other = apply_vocal_reverb_echo(
-            stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len],
-            sample_rate,
-            bpm=bpm_a,
+        dry_vo = stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len]
+        wet_vo = _echo_wet(dry_vo, sample_rate, bpm_a)
+        echo_vox_other = dry_vo * _linear_fade(win_len, 1.0, 0.0) + wet_vo * _linear_fade(
+            win_len, 0.0, 0.8
         )
-        echo_vox_other *= _linear_fade(win_len, 1.0, 0.20)
 
         build_part = drums_a + bass_a + echo_vox_other
 
+        # Cola del eco que sigue sonando sobre el golpe 1 de B
         tail_start = max(0, win_len - max(1, bar_samples // 2))
-        tail_source = apply_vocal_reverb_echo(
-            stems_a["vocals"][:, tail_start:win_len] + stems_a["other"][:, tail_start:win_len],
-            sample_rate,
-            bpm=bpm_a,
-        )
+        tail_source = _echo_wet(dry_vo[:, tail_start:], sample_rate, bpm_a, tail_sec=4.0)
         tail_pad = np.zeros((2, b_len), dtype=np.float32)
+        tail_source = tail_source[:, dry_vo.shape[1] - tail_start:]
         t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.35, 0.0)
+        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.6, 0.0)
 
         drop_b = (
             stems_b["vocals"][:, :b_len]
@@ -693,9 +763,11 @@ def render_transition_window(
     len_b = min(window_len, stems_b["drums"].shape[1])
     mix_len = min(len_a, len_b)
     fade_out_eq, fade_in_eq = _equal_power_fades(mix_len)
-    duck_b_by_vox_a = compute_vocal_ducking_envelope(
+    # El ducking se libera al final para que B termine al 100% (sin salto al cuerpo de B)
+    duck_raw = compute_vocal_ducking_envelope(
         stems_a["vocals"][:, :mix_len], sample_rate, depth=0.55
     )
+    duck_b_by_vox_a = 1.0 - (1.0 - duck_raw) * _linear_fade(mix_len, 1.0, 0.0)
     # Excepción armónica suave: si no son compatibles, atenuar melodía/voz de A en la 1ra mitad
     harm_ramp = max(2048, mix_len // 4)
     harm_mute_a = (
@@ -712,8 +784,8 @@ def render_transition_window(
 
         drums_a = stems_a["drums"][:, :mix_len] * fade_out_eq
         bass_a = stems_a["bass"][:, :mix_len] * bass_mask_a
-        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 0.90, 0.0) * harm_mute_a
-        vox_a = stems_a["vocals"][:, :mix_len] * _linear_fade(mix_len, 0.95, 0.0) * harm_mute_a
+        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
+        vox_a = stems_a["vocals"][:, :mix_len] * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
 
         drums_b = apply_progressive_highpass(
             stems_b["drums"][:, :mix_len],
@@ -723,7 +795,7 @@ def render_transition_window(
             num_slices=16,
         ) * fade_in_eq
         bass_b = stems_b["bass"][:, :mix_len] * bass_mask_b
-        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.15, 1.0) * duck_b_by_vox_a
+        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.0, 1.0) * duck_b_by_vox_a
         vox_b_env = np.zeros(mix_len, dtype=np.float32)
         vox_b_start = int(mix_len * 0.55)
         vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
@@ -759,14 +831,16 @@ def render_transition_window(
         )
 
     if strategy == TransitionStrategy.ACAPELLA_OUT:
-        # Loop Roll / Acapella Intro: Acapella de A sobre beat de B con X-filter
+        # Loop Roll / Acapella Intro: Acapella de A sobre beat de B con X-filter sin saltos
         mid = mix_len // 2
-        vocals_a = apply_vocal_reverb_echo(
-            stems_a["vocals"][:, :mix_len], sample_rate, bpm=bpm_a
-        ) * harm_mute_a
+        vox_a_dry = stems_a["vocals"][:, :mix_len]
+        vox_a_wet = _echo_wet(vox_a_dry, sample_rate, bpm_a)
         vox_a_env = np.ones(mix_len, dtype=np.float32)
-        vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.14)
-        vocals_a *= vox_a_env
+        vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.0)
+        vocals_a = (
+            vox_a_dry * vox_a_env
+            + vox_a_wet * _linear_fade(mix_len, 0.0, 0.45) * _linear_fade(mix_len, 1.0, 0.0)
+        ) * harm_mute_a
 
         drums_a = stems_a["drums"][:, :mix_len] * fade_out_eq
         other_a = apply_progressive_lowpass(
@@ -775,8 +849,9 @@ def render_transition_window(
             start_cutoff_hz=15000.0,
             end_cutoff_hz=350.0,
             num_slices=16,
-        ) * _linear_fade(mix_len, 0.90, 0.0) * harm_mute_a
-        bass_a = stems_a["bass"][:, :mix_len] * _smooth_step_mask(mix_len, mid, ramp_samples=1024)
+        ) * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
+        bass_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=2048)
+        bass_a = stems_a["bass"][:, :mix_len] * bass_mask_a
 
         drums_b = apply_progressive_highpass(
             stems_b["drums"][:, :mix_len],
@@ -786,24 +861,22 @@ def render_transition_window(
             num_slices=16,
         ) * fade_in_eq
 
-        bass_b = stems_b["bass"][:, :mix_len] * (
-            1.0 - _smooth_step_mask(mix_len, mid, ramp_samples=1024)
-        )
+        bass_b = stems_b["bass"][:, :mix_len] * (1.0 - bass_mask_a)
         other_b = (
             stems_b["other"][:, :mix_len]
-            * _linear_fade(mix_len, 0.25, 0.95)
+            * _linear_fade(mix_len, 0.0, 1.0)
             * duck_b_by_vox_a
         )
         vox_b_env = np.zeros(mix_len, dtype=np.float32)
         vox_b_start = int(mix_len * 0.65)
-        vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 0.95)
+        vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
         vocals_b = stems_b["vocals"][:, :mix_len] * vox_b_env * duck_b_by_vox_a
 
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
     # Estrategia 1: Blend / EQ Mix (sin dos bajos simultáneos)
     swap_point = max(1, int(mix_len * 0.65))
-    bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=1024)
+    bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=2048)
     bass_mask_b = 1.0 - bass_mask_a
 
     drums_a_filt = apply_progressive_lowpass(
@@ -835,7 +908,7 @@ def render_transition_window(
         num_slices=16,
     )
 
-    vox_a_fade = _linear_fade(mix_len, 0.95, 0.0) * harm_mute_a
+    vox_a_fade = _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
     vox_b_env = np.zeros(mix_len, dtype=np.float32)
     vox_b_env[swap_point:] = _linear_fade(mix_len - swap_point, 0.0, 1.0)
 
@@ -885,6 +958,55 @@ class StemMixer:
         return stems, sr_out
 
     @staticmethod
+    def _load_original_audio(file_path: Path, target_sr: int) -> np.ndarray | None:
+        """Carga el audio maestro original para cuerpos puros y calibración de stems."""
+        if not file_path.is_file():
+            return None
+        try:
+            import soundfile as sf
+
+            data, sr = sf.read(str(file_path), dtype="float32", always_2d=True)
+            stereo = _ensure_stereo(data.T)
+            if int(sr) != target_sr:
+                from math import gcd
+                from scipy.signal import resample_poly
+
+                g = gcd(int(sr), target_sr)
+                stereo = resample_poly(
+                    stereo, up=target_sr // g, down=int(sr) // g, axis=1
+                ).astype(np.float32)
+            return stereo
+        except Exception as exc:
+            logger.warning(
+                "No se pudo cargar original %s (%s); usando suma de stems.",
+                file_path,
+                exc,
+            )
+            return None
+
+    @staticmethod
+    def _concat_with_micro_xfade(
+        segments: list[np.ndarray],
+        xfade_samples: int,
+    ) -> np.ndarray:
+        """Une segmentos con un micro-crossfade (15ms) para eliminar clics en empalmes."""
+        if not segments:
+            return np.zeros((2, 0), dtype=np.float32)
+        if len(segments) == 1 or xfade_samples <= 1:
+            return np.concatenate(segments, axis=1)
+
+        out = segments[0]
+        for seg in segments[1:]:
+            xf = min(xfade_samples, out.shape[1] // 4, seg.shape[1] // 4)
+            if xf <= 1:
+                out = np.concatenate([out, seg], axis=1)
+                continue
+            fade_out, fade_in = _equal_power_fades(xf)
+            overlap = out[:, -xf:] * fade_out + seg[:, :xf] * fade_in
+            out = np.concatenate([out[:, :-xf], overlap, seg[:, xf:]], axis=1)
+        return out
+
+    @staticmethod
     def _sum_stems(stems: dict[str, np.ndarray]) -> np.ndarray:
         return stems["vocals"] + stems["drums"] + stems["bass"] + stems["other"]
 
@@ -910,7 +1032,7 @@ class StemMixer:
                 "Instala las dependencias con: pip install -r requirements.txt"
             ) from exc
 
-        loaded: list[tuple[SequencedStep, dict[str, np.ndarray], int]] = []
+        loaded: list[tuple[SequencedStep, dict[str, np.ndarray], np.ndarray, int]] = []
         for step in steps:
             rec = self.db.get_stems_by_hash(step.track.file_hash)
             if rec is None:
@@ -918,12 +1040,36 @@ class StemMixer:
                     f"La pista '{step.track.file_name}' no tiene stems separados en caché."
                 )
             stems, sr = self._load_stems_from_cache(rec)
-            gain = compute_loudness_gain(stems)
-            if abs(gain - 1.0) >= 0.02:
-                stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
-            loaded.append((step, stems, sr))
+            orig = self._load_original_audio(Path(step.track.file_path), sr)
+            if orig is not None:
+                # Restaurar el balance real de los 4 stems contra el master original
+                stem_gains = fit_stem_gains(stems, orig)
+                stems = {
+                    name: (audio * stem_gains[name]).astype(np.float32)
+                    for name, audio in stems.items()
+                }
+                min_len = min(orig.shape[1], *(a.shape[1] for a in stems.values()))
+                orig = orig[:, :min_len]
+                stems = {k: v[:, :min_len] for k, v in stems.items()}
+                body_audio = orig
+            else:
+                body_audio = self._sum_stems(stems)
 
-        master_sr = loaded[0][2]
+            # Nivelación controlada aplicada por igual al cuerpo original y a sus 4 stems
+            total_b = body_audio.shape[1]
+            if total_b > 100:
+                mid_b = body_audio[:, int(total_b * 0.2):int(total_b * 0.8)]
+            else:
+                mid_b = body_audio
+            rms = stem_rms(mid_b)
+            gain = float(np.clip(0.15 / rms, 0.55, 1.35)) if rms > 1e-6 else 1.0
+            if abs(gain - 1.0) >= 0.02:
+                body_audio = (body_audio * gain).astype(np.float32)
+                stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
+
+            loaded.append((step, stems, body_audio, sr))
+
+        master_sr = loaded[0][3]
         segments: list[np.ndarray] = []
         decisions: list[TransitionDecision] = []
         timeline: list[TimelineSegment] = []
@@ -956,13 +1102,13 @@ class StemMixer:
             )
 
         if len(loaded) == 1:
-            append_segment(self._sum_stems(loaded[0][1]), loaded[0][0].track)
+            append_segment(loaded[0][2], loaded[0][0].track)
         else:
             prev_offset = find_highlight_cue_in(loaded[0][1], master_sr, loaded[0][0].track)
             prev_strategy: TransitionStrategy | None = None
             for idx in range(len(loaded) - 1):
-                step_a, stems_a, _ = loaded[idx]
-                step_b, stems_b, _ = loaded[idx + 1]
+                step_a, stems_a, body_a, _ = loaded[idx]
+                step_b, stems_b, _body_b, _ = loaded[idx + 1]
                 track_a = step_a.track
                 track_b = step_b.track
 
@@ -1005,30 +1151,46 @@ class StemMixer:
 
                 outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
                 if outro_start_idx > prev_offset:
-                    body_slice = self._slice_stems(stems_a, prev_offset, outro_start_idx)
-                    append_segment(self._sum_stems(body_slice), track_a)
+                    append_segment(body_a[:, prev_offset:outro_start_idx], track_a)
 
-                # Mantener el cuerpo de B en 1.0x nativo; estirar SOLO la ventana de cruce
+                # Mantener el cuerpo de B en 1.0x nativo; ajustar y alinear SOLO el cruce
                 b_len = stems_b["drums"].shape[1]
                 b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
-                b_entry = phase_lock_b_entry(
-                    stems_a["drums"][:, outro_start_idx:outro_start_idx + trans_samples],
-                    stems_b["drums"],
-                    cue_in_b_raw,
-                    master_sr,
-                )
-                if b_entry + b_src_samples > b_len:
-                    b_entry = max(0, b_len - b_src_samples)
-
                 win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
-                win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+
                 if abs(stretch_rate - 1.0) >= 1e-4:
-                    win_b = {
-                        name: time_stretch_stem(audio, master_sr, stretch_rate)[:, :trans_samples]
+                    pad_src = int(0.18 * master_sr)
+                    pad_start = max(0, cue_in_b_raw - pad_src)
+                    pad_end = min(b_len, cue_in_b_raw + b_src_samples + pad_src)
+                    rel_cue_stretched = int(round((cue_in_b_raw - pad_start) / stretch_rate))
+                    drums_b_stretched = time_stretch_stem(
+                        stems_b["drums"][:, pad_start:pad_end], master_sr, stretch_rate
+                    )
+                    locked_rel = phase_lock_b_entry(
+                        win_a["drums"],
+                        drums_b_stretched,
+                        rel_cue_stretched,
+                        master_sr,
+                    )
+                    locked_src = pad_start + int(round(locked_rel * stretch_rate))
+                    b_entry = max(0, min(b_len - b_src_samples, locked_src))
+                    win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+                    win_b_stretched = {
+                        name: time_stretch_stem(audio, master_sr, stretch_rate)
                         for name, audio in win_b_raw.items()
                     }
+                    min_b_len = min(trans_samples, *(a.shape[1] for a in win_b_stretched.values()))
+                    win_b = {k: v[:, :min_b_len] for k, v in win_b_stretched.items()}
                 else:
-                    win_b = win_b_raw
+                    b_entry = phase_lock_b_entry(
+                        win_a["drums"],
+                        stems_b["drums"],
+                        cue_in_b_raw,
+                        master_sr,
+                    )
+                    if b_entry + b_src_samples > b_len:
+                        b_entry = max(0, b_len - b_src_samples)
+                    win_b = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
 
                 harmonic_ok = (
                     True
@@ -1074,14 +1236,12 @@ class StemMixer:
                 )
                 prev_offset = min(b_len, b_entry + extra_b)
 
-            _, last_stems, _ = loaded[-1]
-            if prev_offset < last_stems["drums"].shape[1]:
-                tail = self._sum_stems(
-                    self._slice_stems(last_stems, prev_offset, last_stems["drums"].shape[1])
-                )
-                append_segment(tail, loaded[-1][0].track)
+            last_step, _, last_body, _ = loaded[-1]
+            if prev_offset < last_body.shape[1]:
+                append_segment(last_body[:, prev_offset:], last_step.track)
 
-        full_mix = np.concatenate(segments, axis=1)
+        xfade_samples = max(1, int(0.015 * master_sr))
+        full_mix = self._concat_with_micro_xfade(segments, xfade_samples)
         mastered = soft_limit_master(full_mix, master_sr, ceiling_db=-1.0)
 
         out_path = Path(output_path).resolve()

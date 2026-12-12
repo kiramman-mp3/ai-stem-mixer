@@ -12,6 +12,7 @@ import numpy as np
 from src.db import DatabaseManager, TrackMetadata
 from src.separator import (
     StemSeparator,
+    normalize_stems_jointly,
     peak_normalize_audio,
     select_compute_device,
     stems_exist_on_disk,
@@ -58,6 +59,18 @@ class TestSeparator(unittest.TestCase):
 
         silence = np.zeros((2, 100), dtype=np.float32)
         self.assertTrue(np.allclose(peak_normalize_audio(silence), 0.0))
+
+    def test_normalize_stems_jointly_preserves_ratio(self) -> None:
+        raw = {
+            "vocals": np.ones((2, 64), dtype=np.float32) * 0.4,
+            "drums": np.ones((2, 64), dtype=np.float32) * 0.8,
+            "bass": np.ones((2, 64), dtype=np.float32) * 0.2,
+            "other": np.ones((2, 64), dtype=np.float32) * 0.1,
+        }
+        norm = normalize_stems_jointly(raw, target_peak_db=-1.0)
+        # El ratio entre drums y bass (4:1) debe mantenerse intacto
+        ratio = float(np.max(np.abs(norm["drums"])) / np.max(np.abs(norm["bass"])))
+        self.assertAlmostEqual(ratio, 4.0, places=4)
 
     def test_separate_track_and_cache_skip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
