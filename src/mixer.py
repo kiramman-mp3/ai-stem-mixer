@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Callable
@@ -37,6 +37,18 @@ class TransitionDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class TimelineSegment:
+    """Segmento temporal dentro del set maestro para sincronización en UI."""
+
+    start_sec: float
+    end_sec: float
+    track_a: TrackMetadata
+    track_b: TrackMetadata | None = None
+    strategy: TransitionStrategy | None = None
+    is_transition: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class MixRenderResult:
     """Resultado de la renderización del set maestro."""
 
@@ -45,6 +57,7 @@ class MixRenderResult:
     duration_sec: float
     tracks_count: int
     transitions: list[TransitionDecision]
+    timeline: list[TimelineSegment] = field(default_factory=list)
 
 
 def choose_transition_strategy(
@@ -359,9 +372,37 @@ class StemMixer:
         master_sr = loaded[0][2]
         segments: list[np.ndarray] = []
         decisions: list[TransitionDecision] = []
+        timeline: list[TimelineSegment] = []
+        cursor_samples = 0
+
+        def append_segment(
+            audio: np.ndarray,
+            t_a: TrackMetadata,
+            t_b: TrackMetadata | None = None,
+            strat: TransitionStrategy | None = None,
+            is_trans: bool = False,
+        ) -> None:
+            nonlocal cursor_samples
+            seg_len = audio.shape[1]
+            if seg_len <= 0:
+                return
+            start_s = round(cursor_samples / float(master_sr), 3)
+            cursor_samples += seg_len
+            end_s = round(cursor_samples / float(master_sr), 3)
+            segments.append(audio)
+            timeline.append(
+                TimelineSegment(
+                    start_sec=start_s,
+                    end_sec=end_s,
+                    track_a=t_a,
+                    track_b=t_b,
+                    strategy=strat,
+                    is_transition=is_trans,
+                )
+            )
 
         if len(loaded) == 1:
-            segments.append(self._sum_stems(loaded[0][1]))
+            append_segment(self._sum_stems(loaded[0][1]), loaded[0][0].track)
         else:
             prev_offset = 0
             for idx in range(len(loaded) - 1):
@@ -391,7 +432,7 @@ class StemMixer:
                 outro_start_idx = max(prev_offset, min(a_len - trans_samples, outro_sample))
                 if outro_start_idx > prev_offset:
                     body_slice = self._slice_stems(stems_a, prev_offset, outro_start_idx)
-                    segments.append(self._sum_stems(body_slice))
+                    append_segment(self._sum_stems(body_slice), track_a)
 
                 win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
                 win_b = self._slice_stems(stems_b_adj, 0, trans_samples)
@@ -402,7 +443,13 @@ class StemMixer:
                     strategy,
                     bar_samples,
                 )
-                segments.append(transition_audio)
+                append_segment(
+                    transition_audio,
+                    track_a,
+                    t_b=track_b,
+                    strat=strategy,
+                    is_trans=True,
+                )
 
                 decisions.append(
                     TransitionDecision(
@@ -426,7 +473,7 @@ class StemMixer:
                 tail = self._sum_stems(
                     self._slice_stems(last_stems, prev_offset, last_stems["drums"].shape[1])
                 )
-                segments.append(tail)
+                append_segment(tail, loaded[-1][0].track)
 
         full_mix = np.concatenate(segments, axis=1)
         mastered = soft_limit_master(full_mix, master_sr, ceiling_db=-0.5)
@@ -443,4 +490,5 @@ class StemMixer:
             duration_sec=duration_sec,
             tracks_count=len(loaded),
             transitions=decisions,
+            timeline=timeline,
         )
