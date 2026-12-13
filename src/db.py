@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     outro_end_sec REAL NOT NULL,
     vocal_ratio_intro REAL NOT NULL,
     vocal_ratio_outro REAL NOT NULL,
+    phrase_boundaries_json TEXT NOT NULL DEFAULT '[]',
     analyzed_at TEXT NOT NULL
 );
 
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS stems_cache (
     other_path TEXT NOT NULL,
     sample_rate INTEGER NOT NULL,
     normalized_peak_db REAL NOT NULL,
+    stem_gains_json TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -81,6 +83,7 @@ class TrackMetadata:
     outro_end_sec: float
     vocal_ratio_intro: float
     vocal_ratio_outro: float
+    phrase_boundaries: list[float] = field(default_factory=list)
     analyzed_at: str = ""
     id: int | None = None
 
@@ -99,6 +102,7 @@ class StemCacheRecord:
     other_path: str
     sample_rate: int
     normalized_peak_db: float
+    stem_gains: dict[str, float] | None = None
     created_at: str = ""
     id: int | None = None
 
@@ -108,6 +112,8 @@ def _utc_now_iso() -> str:
 
 
 def _row_to_track(row: sqlite3.Row) -> TrackMetadata:
+    keys = row.keys()
+    phrases_raw = row["phrase_boundaries_json"] if "phrase_boundaries_json" in keys else "[]"
     return TrackMetadata(
         id=row["id"],
         file_hash=row["file_hash"],
@@ -128,11 +134,14 @@ def _row_to_track(row: sqlite3.Row) -> TrackMetadata:
         outro_end_sec=row["outro_end_sec"],
         vocal_ratio_intro=row["vocal_ratio_intro"],
         vocal_ratio_outro=row["vocal_ratio_outro"],
+        phrase_boundaries=json.loads(phrases_raw) if phrases_raw else [],
         analyzed_at=row["analyzed_at"],
     )
 
 
 def _row_to_stem_record(row: sqlite3.Row) -> StemCacheRecord:
+    keys = row.keys()
+    gains_raw = row["stem_gains_json"] if "stem_gains_json" in keys else None
     return StemCacheRecord(
         id=row["id"],
         track_id=row["track_id"],
@@ -145,6 +154,7 @@ def _row_to_stem_record(row: sqlite3.Row) -> StemCacheRecord:
         other_path=row["other_path"],
         sample_rate=row["sample_rate"],
         normalized_peak_db=row["normalized_peak_db"],
+        stem_gains=json.loads(gains_raw) if gains_raw else None,
         created_at=row["created_at"],
     )
 
@@ -172,15 +182,28 @@ class DatabaseManager:
             conn.close()
 
     def initialize(self) -> None:
-        """Crea las tablas e índices si no existen."""
+        """Crea las tablas e índices y migra columnas nuevas de forma segura."""
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            track_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(tracks);").fetchall()
+            }
+            if "phrase_boundaries_json" not in track_cols:
+                conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN phrase_boundaries_json TEXT NOT NULL DEFAULT '[]';"
+                )
+            stem_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(stems_cache);").fetchall()
+            }
+            if "stem_gains_json" not in stem_cols:
+                conn.execute("ALTER TABLE stems_cache ADD COLUMN stem_gains_json TEXT;")
 
     def upsert_track(self, track: TrackMetadata) -> int:
         """Inserta o actualiza una pista por `file_hash` y retorna su ID."""
         analyzed_at = track.analyzed_at or _utc_now_iso()
         beat_grid_json = json.dumps(track.beat_grid)
         downbeat_grid_json = json.dumps(track.downbeat_grid)
+        phrase_boundaries_json = json.dumps(track.phrase_boundaries)
 
         sql = """
         INSERT INTO tracks (
@@ -188,8 +211,8 @@ class DatabaseManager:
             duration_sec, sample_rate, bpm, beat_grid_json, downbeat_grid_json,
             rms_energy, key_musical, camelot_code,
             intro_start_sec, intro_end_sec, outro_start_sec, outro_end_sec,
-            vocal_ratio_intro, vocal_ratio_outro, analyzed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            vocal_ratio_intro, vocal_ratio_outro, phrase_boundaries_json, analyzed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_hash) DO UPDATE SET
             file_path = excluded.file_path,
             file_name = excluded.file_name,
@@ -208,6 +231,7 @@ class DatabaseManager:
             outro_end_sec = excluded.outro_end_sec,
             vocal_ratio_intro = excluded.vocal_ratio_intro,
             vocal_ratio_outro = excluded.vocal_ratio_outro,
+            phrase_boundaries_json = excluded.phrase_boundaries_json,
             analyzed_at = excluded.analyzed_at;
         """
         params = (
@@ -229,6 +253,7 @@ class DatabaseManager:
             track.outro_end_sec,
             track.vocal_ratio_intro,
             track.vocal_ratio_outro,
+            phrase_boundaries_json,
             analyzed_at,
         )
         with self.connect() as conn:
@@ -264,12 +289,15 @@ class DatabaseManager:
     def upsert_stems_cache(self, record: StemCacheRecord) -> int:
         """Inserta o actualiza el registro de stems cacheados para una pista."""
         created_at = record.created_at or _utc_now_iso()
+        stem_gains_json = (
+            json.dumps(record.stem_gains) if record.stem_gains is not None else None
+        )
         sql = """
         INSERT INTO stems_cache (
             track_id, file_hash, model_name, cache_dir,
             vocals_path, drums_path, bass_path, other_path,
-            sample_rate, normalized_peak_db, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            sample_rate, normalized_peak_db, stem_gains_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_hash) DO UPDATE SET
             track_id = excluded.track_id,
             model_name = excluded.model_name,
@@ -280,6 +308,7 @@ class DatabaseManager:
             other_path = excluded.other_path,
             sample_rate = excluded.sample_rate,
             normalized_peak_db = excluded.normalized_peak_db,
+            stem_gains_json = COALESCE(excluded.stem_gains_json, stems_cache.stem_gains_json),
             created_at = excluded.created_at;
         """
         params = (
@@ -293,6 +322,7 @@ class DatabaseManager:
             record.other_path,
             record.sample_rate,
             record.normalized_peak_db,
+            stem_gains_json,
             created_at,
         )
         with self.connect() as conn:
@@ -303,6 +333,14 @@ class DatabaseManager:
             ).fetchone()
             assert row is not None
             return int(row["id"])
+
+    def update_stem_gains(self, file_hash: str, gains: dict[str, float]) -> None:
+        """Guarda en caché las ganancias calibradas por stem para evitar recalcularlas."""
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE stems_cache SET stem_gains_json = ? WHERE file_hash = ?;",
+                (json.dumps(gains), file_hash),
+            )
 
     def get_stems_by_hash(self, file_hash: str) -> StemCacheRecord | None:
         with self.connect() as conn:

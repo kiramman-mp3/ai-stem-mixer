@@ -11,8 +11,8 @@ SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".flac", ".wav"}
 
 # Parámetros de análisis DSP
 ANALYSIS_SAMPLE_RATE: int = 22050
-MIN_BPM: float = 60.0
-MAX_BPM: float = 200.0
+MIN_BPM: float = 70.0
+MAX_BPM: float = 165.0
 BEATS_PER_BAR: int = 4
 DEFAULT_INTRO_BARS: int = 16
 MAX_INTRO_BARS: int = 32
