@@ -190,7 +190,8 @@ class DatabaseManager:
             }
             if "phrase_boundaries_json" not in track_cols:
                 conn.execute(
-                    "ALTER TABLE tracks ADD COLUMN phrase_boundaries_json TEXT NOT NULL DEFAULT '[]';"
+                    "ALTER TABLE tracks "
+                    "ADD COLUMN phrase_boundaries_json TEXT NOT NULL DEFAULT '[]';"
                 )
             stem_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(stems_cache);").fetchall()
