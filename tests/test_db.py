@@ -86,6 +86,13 @@ class TestDatabaseManager(unittest.TestCase):
         self.assertIsNotNone(fetched_stem)
         assert fetched_stem is not None
         self.assertEqual(fetched_stem.model_name, "htdemucs")
+        self.assertIsNone(fetched_stem.stem_gains)
+
+        gains = {"vocals": 1.2, "drums": 1.4, "bass": 0.7, "other": 1.0}
+        self.db.update_stem_gains("hash1", gains)
+        refetched = self.db.get_stems_by_hash("hash1")
+        assert refetched is not None
+        self.assertEqual(refetched.stem_gains, gains)
 
 
 if __name__ == "__main__":

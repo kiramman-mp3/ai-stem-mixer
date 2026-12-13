@@ -14,6 +14,7 @@ from src.analyzer import (
     compute_downbeats,
     compute_file_sha256,
     detect_intro_outro,
+    detect_phrase_boundaries,
     discover_audio_files,
     estimate_key_from_chroma,
     estimate_vocal_presence,
@@ -52,9 +53,18 @@ class TestAnalyzerHelpers(unittest.TestCase):
         self.assertEqual(cam_min, "8A")
 
     def test_normalize_bpm_bounds(self) -> None:
-        self.assertEqual(normalize_bpm(64.0), 64.0)
+        self.assertEqual(normalize_bpm(95.0), 95.0)
+        self.assertEqual(normalize_bpm(64.0), 128.0)
+        self.assertEqual(normalize_bpm(198.76), 99.38)
         self.assertEqual(normalize_bpm(45.0), 90.0)
         self.assertEqual(normalize_bpm(250.0), 125.0)
+
+    def test_detect_phrase_boundaries(self) -> None:
+        sr = 8000
+        downbeats = [i * 2.0 for i in range(32)]
+        y = np.random.default_rng(1).normal(0, 0.1, size=sr * 64).astype(np.float32)
+        bounds = detect_phrase_boundaries(y, sr, downbeats)
+        self.assertGreaterEqual(len(bounds), 2)
 
     def test_compute_downbeats_and_intro_outro(self) -> None:
         beats = [i * 0.5 for i in range(160)]  # 120 BPM, 80s, 40 compases

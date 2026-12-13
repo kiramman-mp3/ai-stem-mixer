@@ -183,6 +183,41 @@ def estimate_vocal_presence(
     return round(float(np.clip(ratio, 0.0, 1.0)), 4)
 
 
+def detect_phrase_boundaries(
+    y: np.ndarray,
+    sr: int,
+    downbeats: list[float],
+    phrase_bars: int = 8,
+) -> list[float]:
+    """Detecta límites estructurales (verso/coro/breakdown) alineados a frases de 8 compases."""
+    if len(downbeats) < phrase_bars + 2:
+        return [round(float(t), 4) for t in downbeats[::phrase_bars]] if downbeats else []
+
+    try:
+        import librosa
+
+        mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13)
+        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
+        features = np.vstack([librosa.util.normalize(mfcc), librosa.util.normalize(chroma)])
+        db_frames = librosa.time_to_frames(np.asarray(downbeats), sr=sr)
+        db_frames = np.clip(db_frames, 0, max(0, features.shape[1] - 1))
+        synced = librosa.util.sync(features, db_frames, aggregate=np.median)
+        k = max(2, min(8, synced.shape[1] // phrase_bars))
+        bounds = librosa.segment.agglomerative(synced, k=k)
+        # Ajustar cada límite al múltiplo más cercano de 4/8 compases
+        snapped: list[float] = []
+        for idx in sorted(set(int(b) for b in bounds)):
+            if 0 <= idx < len(downbeats):
+                aligned_idx = int(round(idx / 4.0) * 4)
+                aligned_idx = max(0, min(len(downbeats) - 1, aligned_idx))
+                val = round(float(downbeats[aligned_idx]), 4)
+                if not snapped or abs(val - snapped[-1]) >= 4.0:
+                    snapped.append(val)
+        return snapped
+    except Exception:
+        return [round(float(downbeats[i]), 4) for i in range(0, len(downbeats), phrase_bars)]
+
+
 def detect_intro_outro(
     y: np.ndarray,
     sr: int,
@@ -315,6 +350,7 @@ class AudioAnalyzer:
             vocal_intro,
             vocal_outro,
         ) = detect_intro_outro(y, sr, duration_sec, downbeat_grid, bpm)
+        phrase_boundaries = detect_phrase_boundaries(y, sr, downbeat_grid)
 
         metadata = TrackMetadata(
             file_hash=file_hash,
@@ -335,6 +371,7 @@ class AudioAnalyzer:
             outro_end_sec=outro_end,
             vocal_ratio_intro=vocal_intro,
             vocal_ratio_outro=vocal_outro,
+            phrase_boundaries=phrase_boundaries,
         )
         track_id = self.db.upsert_track(metadata)
         saved = self.db.get_track_by_hash(file_hash)
