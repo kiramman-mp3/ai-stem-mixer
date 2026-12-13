@@ -7,7 +7,7 @@ import shutil
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -49,6 +49,7 @@ class TimelineSegment:
     track_b: TrackMetadata | None = None
     strategy: TransitionStrategy | None = None
     is_transition: bool = False
+    source_start_sec: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +190,35 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
     left = np.interp(x_new, x_old, stereo[0]).astype(np.float32)
     right = np.interp(x_new, x_old, stereo[1]).astype(np.float32)
     return np.vstack([left, right])
+
+
+def apply_tempo_ramp(
+    audio: np.ndarray,
+    sample_rate: int,
+    start_rate: float,
+    end_rate: float = 1.0,
+) -> np.ndarray:
+    """Aplica una rampa gradual de tempo (`start_rate` -> `end_rate`) sin alterar el tono."""
+    stereo = _ensure_stereo(audio)
+    n = stereo.shape[1]
+    if n < 64 or (abs(start_rate - 1.0) < 1e-4 and abs(end_rate - 1.0) < 1e-4):
+        return stereo
+
+    try:
+        import pedalboard
+
+        factors = np.linspace(float(start_rate), float(end_rate), n, dtype=np.float64)
+        ramped = pedalboard.time_stretch(
+            np.ascontiguousarray(stereo, dtype=np.float32),
+            float(sample_rate),
+            stretch_factor=factors,
+            high_quality=True,
+            transient_mode="crisp",
+        )
+        return _ensure_stereo(ramped)
+    except Exception:
+        avg_rate = 0.5 * (start_rate + end_rate)
+        return time_stretch_stem(stereo, sample_rate, avg_rate)
 
 
 def _apply_progressive_filter(
@@ -476,10 +506,11 @@ def find_highlight_cue_in(
             chosen = sample_idx
             break
 
+    grid = track.phrase_boundaries or track.downbeat_grid
     chosen = snap_to_nearest_downbeat(
         chosen,
         sample_rate,
-        track.downbeat_grid,
+        grid,
         min_sample=0,
         max_sample=max(0, total - win),
     )
@@ -515,10 +546,11 @@ def find_highlight_cue_out(
             best_score = score
             best_idx = idx
 
+    grid = track.phrase_boundaries or track.downbeat_grid
     return snap_to_nearest_downbeat(
         best_idx,
         sample_rate,
-        track.downbeat_grid,
+        grid,
         min_sample=prev_offset,
         max_sample=max(prev_offset, total - trans_samples),
     )
@@ -1014,13 +1046,186 @@ class StemMixer:
     def _slice_stems(stems: dict[str, np.ndarray], start: int, end: int) -> dict[str, np.ndarray]:
         return {k: v[:, start:end] for k, v in stems.items()}
 
+    def _load_calibrated_track(
+        self,
+        step: SequencedStep,
+    ) -> tuple[dict[str, np.ndarray], np.ndarray, int]:
+        """Carga los stems y el original de una pista, usando caché SQLite de `stem_gains`."""
+        rec = self.db.get_stems_by_hash(step.track.file_hash)
+        if rec is None:
+            raise RuntimeError(
+                f"La pista '{step.track.file_name}' no tiene stems separados en caché."
+            )
+        stems, sr = self._load_stems_from_cache(rec)
+        orig = self._load_original_audio(Path(step.track.file_path), sr)
+        if orig is not None:
+            stem_gains = rec.stem_gains
+            if not stem_gains:
+                stem_gains = fit_stem_gains(stems, orig)
+                self.db.update_stem_gains(step.track.file_hash, stem_gains)
+            stems = {
+                name: (audio * float(stem_gains.get(name, 1.0))).astype(np.float32)
+                for name, audio in stems.items()
+            }
+            min_len = min(orig.shape[1], *(a.shape[1] for a in stems.values()))
+            orig = orig[:, :min_len]
+            stems = {k: v[:, :min_len] for k, v in stems.items()}
+            body_audio = orig
+        else:
+            body_audio = self._sum_stems(stems)
+
+        total_b = body_audio.shape[1]
+        if total_b > 100:
+            mid_b = body_audio[:, int(total_b * 0.2):int(total_b * 0.8)]
+        else:
+            mid_b = body_audio
+        rms = stem_rms(mid_b)
+        gain = float(np.clip(0.15 / rms, 0.55, 1.35)) if rms > 1e-6 else 1.0
+        if abs(gain - 1.0) >= 0.02:
+            body_audio = (body_audio * gain).astype(np.float32)
+            stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
+        return stems, body_audio, sr
+
+    def _compute_pair_transition(
+        self,
+        step_a: SequencedStep,
+        stems_a: dict[str, np.ndarray],
+        step_b: SequencedStep,
+        stems_b: dict[str, np.ndarray],
+        body_b: np.ndarray,
+        master_sr: int,
+        prev_offset: int,
+        prev_strategy: TransitionStrategy | None,
+        strategy_override: TransitionStrategy | None = None,
+    ) -> tuple[int, np.ndarray, np.ndarray, int, TransitionDecision]:
+        """Calcula cruce, rampa de tempo post-transición y nuevo offset de B."""
+        track_a = step_a.track
+        track_b = step_b.track
+        bar_sec = (60.0 / max(track_a.bpm, 1.0)) * BEATS_PER_BAR
+        bar_samples = max(1, int(bar_sec * master_sr))
+        a_len = stems_a["drums"].shape[1]
+        b_len = stems_b["drums"].shape[1]
+
+        est_trans = bar_samples * 8
+        cue_out_a = find_highlight_cue_out(stems_a, master_sr, track_a, prev_offset, est_trans)
+        cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
+
+        if strategy_override is not None:
+            strategy = strategy_override
+        else:
+            probe_a = self._slice_stems(
+                stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
+            )
+            probe_b = self._slice_stems(
+                stems_b, cue_in_b_raw, min(b_len, cue_in_b_raw + bar_samples * 8)
+            )
+            strategy = choose_transition_strategy(
+                track_a,
+                track_b,
+                step_b.incoming_edge,
+                vocals_a_rms=stem_rms(probe_a["vocals"]),
+                full_a_rms=stem_rms(self._sum_stems(probe_a)),
+                vocals_b_rms=stem_rms(probe_b["vocals"]),
+                full_b_rms=stem_rms(self._sum_stems(probe_b)),
+                prev_strategy=prev_strategy,
+            )
+
+        stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
+        if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
+            stretch_rate = 1.0
+
+        trans_bars = 2 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 4
+        trans_samples = bar_samples * trans_bars
+        outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
+
+        b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
+        win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
+
+        if abs(stretch_rate - 1.0) >= 1e-4:
+            pad_src = int(0.18 * master_sr)
+            pad_start = max(0, cue_in_b_raw - pad_src)
+            pad_end = min(b_len, cue_in_b_raw + b_src_samples + pad_src)
+            rel_cue_stretched = int(round((cue_in_b_raw - pad_start) / stretch_rate))
+            drums_b_stretched = time_stretch_stem(
+                stems_b["drums"][:, pad_start:pad_end], master_sr, stretch_rate
+            )
+            locked_rel = phase_lock_b_entry(
+                win_a["drums"],
+                drums_b_stretched,
+                rel_cue_stretched,
+                master_sr,
+            )
+            locked_src = pad_start + int(round(locked_rel * stretch_rate))
+            b_entry = max(0, min(b_len - b_src_samples, locked_src))
+            win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+            win_b_stretched = {
+                name: time_stretch_stem(audio, master_sr, stretch_rate)
+                for name, audio in win_b_raw.items()
+            }
+            min_b_len = min(trans_samples, *(a.shape[1] for a in win_b_stretched.values()))
+            win_b = {k: v[:, :min_b_len] for k, v in win_b_stretched.items()}
+        else:
+            b_entry = phase_lock_b_entry(
+                win_a["drums"],
+                stems_b["drums"],
+                cue_in_b_raw,
+                master_sr,
+            )
+            if b_entry + b_src_samples > b_len:
+                b_entry = max(0, b_len - b_src_samples)
+            win_b = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+
+        harmonic_ok = (
+            True
+            if step_b.incoming_edge is None
+            else step_b.incoming_edge.harmonic_compatible
+        )
+        transition_audio = render_transition_window(
+            win_a,
+            win_b,
+            master_sr,
+            strategy,
+            bar_samples,
+            harmonic_compatible=harmonic_ok,
+            bpm_a=track_a.bpm,
+        )
+
+        extra_b = (
+            b_src_samples
+            if strategy != TransitionStrategy.DRUM_ROLL_CUT
+            else min(b_src_samples, b_len - b_entry)
+        )
+        next_offset = min(b_len, b_entry + extra_b)
+
+        # Rampa suave de tempo (2 compases) de `stretch_rate` -> `1.0` tras la transición
+        ramp_audio = np.zeros((2, 0), dtype=np.float32)
+        if abs(stretch_rate - 1.0) >= 0.005 and next_offset + bar_samples * 2 < body_b.shape[1]:
+            ramp_src = bar_samples * 2
+            ramp_audio = apply_tempo_ramp(
+                body_b[:, next_offset:next_offset + ramp_src],
+                master_sr,
+                start_rate=stretch_rate,
+                end_rate=1.0,
+            )
+            next_offset += ramp_src
+
+        decision = TransitionDecision(
+            from_track=track_a.file_name,
+            to_track=track_b.file_name,
+            strategy=strategy,
+            stretch_rate=stretch_rate,
+            transition_bars=trans_bars,
+        )
+        return outro_start_idx, transition_audio, ramp_audio, next_offset, decision
+
     def render_mix(
         self,
         steps: list[SequencedStep],
         output_path: Path | str,
         on_progress: Callable[[str], None] | None = None,
+        strategy_overrides: dict[tuple[str, str], TransitionStrategy] | None = None,
     ) -> MixRenderResult:
-        """Renderiza la playlist secuenciada y exporta el archivo maestro WAV/FLAC."""
+        """Renderiza en streaming (2 pistas en RAM a la vez) y exporta WAV/FLAC maestro."""
         if not steps:
             raise ValueError("La playlist está vacía; no hay pistas para mezclar.")
 
@@ -1032,229 +1237,247 @@ class StemMixer:
                 "Instala las dependencias con: pip install -r requirements.txt"
             ) from exc
 
-        loaded: list[tuple[SequencedStep, dict[str, np.ndarray], np.ndarray, int]] = []
-        for step in steps:
-            rec = self.db.get_stems_by_hash(step.track.file_hash)
-            if rec is None:
-                raise RuntimeError(
-                    f"La pista '{step.track.file_name}' no tiene stems separados en caché."
-                )
-            stems, sr = self._load_stems_from_cache(rec)
-            orig = self._load_original_audio(Path(step.track.file_path), sr)
-            if orig is not None:
-                # Restaurar el balance real de los 4 stems contra el master original
-                stem_gains = fit_stem_gains(stems, orig)
-                stems = {
-                    name: (audio * stem_gains[name]).astype(np.float32)
-                    for name, audio in stems.items()
-                }
-                min_len = min(orig.shape[1], *(a.shape[1] for a in stems.values()))
-                orig = orig[:, :min_len]
-                stems = {k: v[:, :min_len] for k, v in stems.items()}
-                body_audio = orig
-            else:
-                body_audio = self._sum_stems(stems)
-
-            # Nivelación controlada aplicada por igual al cuerpo original y a sus 4 stems
-            total_b = body_audio.shape[1]
-            if total_b > 100:
-                mid_b = body_audio[:, int(total_b * 0.2):int(total_b * 0.8)]
-            else:
-                mid_b = body_audio
-            rms = stem_rms(mid_b)
-            gain = float(np.clip(0.15 / rms, 0.55, 1.35)) if rms > 1e-6 else 1.0
-            if abs(gain - 1.0) >= 0.02:
-                body_audio = (body_audio * gain).astype(np.float32)
-                stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
-
-            loaded.append((step, stems, body_audio, sr))
-
-        master_sr = loaded[0][3]
-        segments: list[np.ndarray] = []
-        decisions: list[TransitionDecision] = []
-        timeline: list[TimelineSegment] = []
-        cursor_samples = 0
-
-        def append_segment(
-            audio: np.ndarray,
-            t_a: TrackMetadata,
-            t_b: TrackMetadata | None = None,
-            strat: TransitionStrategy | None = None,
-            is_trans: bool = False,
-        ) -> None:
-            nonlocal cursor_samples
-            seg_len = audio.shape[1]
-            if seg_len <= 0:
-                return
-            start_s = round(cursor_samples / float(master_sr), 3)
-            cursor_samples += seg_len
-            end_s = round(cursor_samples / float(master_sr), 3)
-            segments.append(audio)
-            timeline.append(
-                TimelineSegment(
-                    start_sec=start_s,
-                    end_sec=end_s,
-                    track_a=t_a,
-                    track_b=t_b,
-                    strategy=strat,
-                    is_transition=is_trans,
-                )
-            )
-
-        if len(loaded) == 1:
-            append_segment(loaded[0][2], loaded[0][0].track)
-        else:
-            prev_offset = find_highlight_cue_in(loaded[0][1], master_sr, loaded[0][0].track)
-            prev_strategy: TransitionStrategy | None = None
-            for idx in range(len(loaded) - 1):
-                step_a, stems_a, body_a, _ = loaded[idx]
-                step_b, stems_b, _body_b, _ = loaded[idx + 1]
-                track_a = step_a.track
-                track_b = step_b.track
-
-                bar_sec = (60.0 / max(track_a.bpm, 1.0)) * BEATS_PER_BAR
-                bar_samples = max(1, int(bar_sec * master_sr))
-                a_len = stems_a["drums"].shape[1]
-                b_len_raw = stems_b["drums"].shape[1]
-
-                # Calcular Hot Cue Out (momento destacado de A) y Hot Cue In (drop de B)
-                est_trans = bar_samples * 8
-                cue_out_a = find_highlight_cue_out(
-                    stems_a, master_sr, track_a, prev_offset, est_trans
-                )
-                cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
-
-                probe_a = self._slice_stems(
-                    stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
-                )
-                probe_b = self._slice_stems(
-                    stems_b, cue_in_b_raw, min(b_len_raw, cue_in_b_raw + bar_samples * 8)
-                )
-                strategy = choose_transition_strategy(
-                    track_a,
-                    track_b,
-                    step_b.incoming_edge,
-                    vocals_a_rms=stem_rms(probe_a["vocals"]),
-                    full_a_rms=stem_rms(self._sum_stems(probe_a)),
-                    vocals_b_rms=stem_rms(probe_b["vocals"]),
-                    full_b_rms=stem_rms(self._sum_stems(probe_b)),
-                    prev_strategy=prev_strategy,
-                )
-                prev_strategy = strategy
-
-                stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-                if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
-                    stretch_rate = 1.0
-
-                trans_bars = 2 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 4
-                trans_samples = bar_samples * trans_bars
-
-                outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
-                if outro_start_idx > prev_offset:
-                    append_segment(body_a[:, prev_offset:outro_start_idx], track_a)
-
-                # Mantener el cuerpo de B en 1.0x nativo; ajustar y alinear SOLO el cruce
-                b_len = stems_b["drums"].shape[1]
-                b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
-                win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
-
-                if abs(stretch_rate - 1.0) >= 1e-4:
-                    pad_src = int(0.18 * master_sr)
-                    pad_start = max(0, cue_in_b_raw - pad_src)
-                    pad_end = min(b_len, cue_in_b_raw + b_src_samples + pad_src)
-                    rel_cue_stretched = int(round((cue_in_b_raw - pad_start) / stretch_rate))
-                    drums_b_stretched = time_stretch_stem(
-                        stems_b["drums"][:, pad_start:pad_end], master_sr, stretch_rate
-                    )
-                    locked_rel = phase_lock_b_entry(
-                        win_a["drums"],
-                        drums_b_stretched,
-                        rel_cue_stretched,
-                        master_sr,
-                    )
-                    locked_src = pad_start + int(round(locked_rel * stretch_rate))
-                    b_entry = max(0, min(b_len - b_src_samples, locked_src))
-                    win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
-                    win_b_stretched = {
-                        name: time_stretch_stem(audio, master_sr, stretch_rate)
-                        for name, audio in win_b_raw.items()
-                    }
-                    min_b_len = min(trans_samples, *(a.shape[1] for a in win_b_stretched.values()))
-                    win_b = {k: v[:, :min_b_len] for k, v in win_b_stretched.items()}
-                else:
-                    b_entry = phase_lock_b_entry(
-                        win_a["drums"],
-                        stems_b["drums"],
-                        cue_in_b_raw,
-                        master_sr,
-                    )
-                    if b_entry + b_src_samples > b_len:
-                        b_entry = max(0, b_len - b_src_samples)
-                    win_b = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
-
-                harmonic_ok = (
-                    True
-                    if step_b.incoming_edge is None
-                    else step_b.incoming_edge.harmonic_compatible
-                )
-                transition_audio = render_transition_window(
-                    win_a,
-                    win_b,
-                    master_sr,
-                    strategy,
-                    bar_samples,
-                    harmonic_compatible=harmonic_ok,
-                    bpm_a=track_a.bpm,
-                )
-                append_segment(
-                    transition_audio,
-                    track_a,
-                    t_b=track_b,
-                    strat=strategy,
-                    is_trans=True,
-                )
-
-                decisions.append(
-                    TransitionDecision(
-                        from_track=track_a.file_name,
-                        to_track=track_b.file_name,
-                        strategy=strategy,
-                        stretch_rate=stretch_rate,
-                        transition_bars=trans_bars,
-                    )
-                )
-                if on_progress:
-                    on_progress(
-                        f"Transición {track_a.file_name} -> {track_b.file_name} "
-                        f"[{strategy.value}, rate={stretch_rate}]"
-                    )
-
-                extra_b = (
-                    b_src_samples
-                    if strategy != TransitionStrategy.DRUM_ROLL_CUT
-                    else min(b_src_samples, b_len - b_entry)
-                )
-                prev_offset = min(b_len, b_entry + extra_b)
-
-            last_step, _, last_body, _ = loaded[-1]
-            if prev_offset < last_body.shape[1]:
-                append_segment(last_body[:, prev_offset:], last_step.track)
-
-        xfade_samples = max(1, int(0.015 * master_sr))
-        full_mix = self._concat_with_micro_xfade(segments, xfade_samples)
-        mastered = soft_limit_master(full_mix, master_sr, ceiling_db=-1.0)
-
+        stems_curr, body_curr, master_sr = self._load_calibrated_track(steps[0])
         out_path = Path(output_path).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         subtype = "PCM_24" if out_path.suffix.lower() in {".wav", ".flac"} else None
-        sf.write(str(out_path), mastered.T, master_sr, subtype=subtype)
 
-        duration_sec = round(mastered.shape[1] / float(master_sr), 3)
+        decisions: list[TransitionDecision] = []
+        timeline: list[TimelineSegment] = []
+        cursor_samples = 0
+        xfade_samples = max(1, int(0.015 * master_sr))
+        pending_tail: np.ndarray | None = None
+
+        with sf.SoundFile(
+            str(out_path),
+            mode="w",
+            samplerate=master_sr,
+            channels=2,
+            subtype=subtype,
+        ) as writer:
+
+            def write_segment(
+                audio: np.ndarray,
+                t_a: TrackMetadata,
+                t_b: TrackMetadata | None = None,
+                strat: TransitionStrategy | None = None,
+                is_trans: bool = False,
+                source_start_sample: int = 0,
+            ) -> None:
+                nonlocal cursor_samples, pending_tail
+                seg_len = audio.shape[1]
+                if seg_len <= 0:
+                    return
+
+                limited = soft_limit_master(audio, master_sr, ceiling_db=-1.0)
+                if pending_tail is not None:
+                    xf = min(xfade_samples, pending_tail.shape[1], limited.shape[1] // 4)
+                    if xf > 1:
+                        fade_out, fade_in = _equal_power_fades(xf)
+                        overlap = pending_tail[:, -xf:] * fade_out + limited[:, :xf] * fade_in
+                        if pending_tail.shape[1] > xf:
+                            writer.write(pending_tail[:, :-xf].T)
+                        writer.write(overlap.T)
+                        limited = limited[:, xf:]
+                    else:
+                        writer.write(pending_tail.T)
+                    pending_tail = None
+
+                start_s = round(cursor_samples / float(master_sr), 3)
+                cursor_samples += limited.shape[1]
+                end_s = round(cursor_samples / float(master_sr), 3)
+                timeline.append(
+                    TimelineSegment(
+                        start_sec=start_s,
+                        end_sec=end_s,
+                        track_a=t_a,
+                        track_b=t_b,
+                        strategy=strat,
+                        is_transition=is_trans,
+                        source_start_sec=round(source_start_sample / float(master_sr), 3),
+                    )
+                )
+
+                if limited.shape[1] > xfade_samples:
+                    writer.write(limited[:, :-xfade_samples].T)
+                    pending_tail = limited[:, -xfade_samples:]
+                else:
+                    pending_tail = limited
+
+            if len(steps) == 1:
+                write_segment(body_curr, steps[0].track, source_start_sample=0)
+            else:
+                prev_offset = find_highlight_cue_in(stems_curr, master_sr, steps[0].track)
+                prev_strategy: TransitionStrategy | None = None
+                overrides = strategy_overrides or {}
+
+                for idx in range(len(steps) - 1):
+                    step_a = steps[idx]
+                    step_b = steps[idx + 1]
+                    stems_next, body_next, _ = self._load_calibrated_track(step_b)
+
+                    override = overrides.get((step_a.track.file_hash, step_b.track.file_hash))
+                    (
+                        outro_start_idx,
+                        transition_audio,
+                        ramp_audio,
+                        next_offset,
+                        decision,
+                    ) = self._compute_pair_transition(
+                        step_a,
+                        stems_curr,
+                        step_b,
+                        stems_next,
+                        body_next,
+                        master_sr,
+                        prev_offset,
+                        prev_strategy,
+                        strategy_override=override,
+                    )
+                    prev_strategy = decision.strategy
+
+                    if outro_start_idx > prev_offset:
+                        write_segment(
+                            body_curr[:, prev_offset:outro_start_idx],
+                            step_a.track,
+                            source_start_sample=prev_offset,
+                        )
+
+                    write_segment(
+                        transition_audio,
+                        step_a.track,
+                        t_b=step_b.track,
+                        strat=decision.strategy,
+                        is_trans=True,
+                        source_start_sample=outro_start_idx,
+                    )
+                    if ramp_audio.shape[1] > 0:
+                        write_segment(
+                            ramp_audio,
+                            step_b.track,
+                            source_start_sample=max(0, next_offset - ramp_audio.shape[1]),
+                        )
+
+                    decisions.append(decision)
+                    if on_progress:
+                        on_progress(
+                            f"Transición {step_a.track.file_name} -> {step_b.track.file_name} "
+                            f"[{decision.strategy.value}, rate={decision.stretch_rate}]"
+                        )
+
+                    # Liberar pista A y avanzar con B en memoria
+                    stems_curr = stems_next
+                    body_curr = body_next
+                    prev_offset = next_offset
+
+                if prev_offset < body_curr.shape[1]:
+                    write_segment(
+                        body_curr[:, prev_offset:],
+                        steps[-1].track,
+                        source_start_sample=prev_offset,
+                    )
+
+            if pending_tail is not None and pending_tail.shape[1] > 0:
+                writer.write(pending_tail.T)
+
+        duration_sec = round(cursor_samples / float(master_sr), 3)
         return MixRenderResult(
             output_path=out_path,
             sample_rate=master_sr,
             duration_sec=duration_sec,
-            tracks_count=len(loaded),
+            tracks_count=len(steps),
             transitions=decisions,
+            timeline=timeline,
+        )
+
+    def render_transition_preview(
+        self,
+        step_a: SequencedStep,
+        step_b: SequencedStep,
+        output_path: Path | str,
+        strategy_override: TransitionStrategy | None = None,
+        pre_sec: float = 4.0,
+        post_sec: float = 4.0,
+    ) -> MixRenderResult:
+        """Renderiza rápidamente solo un cruce A -> B (~15s) para previsualización en UI."""
+        import soundfile as sf
+
+        stems_a, body_a, master_sr = self._load_calibrated_track(step_a)
+        stems_b, body_b, _ = self._load_calibrated_track(step_b)
+        prev_offset = find_highlight_cue_in(stems_a, master_sr, step_a.track)
+
+        (
+            outro_start_idx,
+            transition_audio,
+            ramp_audio,
+            next_offset,
+            decision,
+        ) = self._compute_pair_transition(
+            step_a,
+            stems_a,
+            step_b,
+            stems_b,
+            body_b,
+            master_sr,
+            prev_offset,
+            prev_strategy=None,
+            strategy_override=strategy_override,
+        )
+
+        pre_samples = int(pre_sec * master_sr)
+        post_samples = int(post_sec * master_sr)
+        pre_start = max(0, outro_start_idx - pre_samples)
+        pre_audio = body_a[:, pre_start:outro_start_idx]
+        post_end = min(body_b.shape[1], next_offset + post_samples)
+        post_audio = body_b[:, next_offset:post_end]
+
+        parts: list[tuple[Any, ...]] = [
+            (pre_audio, step_a.track, None, None, False, pre_start),
+            (
+                transition_audio,
+                step_a.track,
+                step_b.track,
+                decision.strategy,
+                True,
+                outro_start_idx,
+            ),
+        ]
+        if ramp_audio.shape[1] > 0:
+            parts.append((ramp_audio, step_b.track, None, None, False, next_offset))
+        parts.append((post_audio, step_b.track, None, None, False, next_offset))
+
+        raw_segments = [p[0] for p in parts if p[0].shape[1] > 0]
+        full = self._concat_with_micro_xfade(raw_segments, max(1, int(0.015 * master_sr)))
+        mastered = soft_limit_master(full, master_sr, ceiling_db=-1.0)
+
+        timeline: list[TimelineSegment] = []
+        cursor = 0
+        for audio, t_a, t_b, strat, is_tr, src_start in parts:
+            if audio.shape[1] <= 0:
+                continue
+            s_sec = round(cursor / float(master_sr), 3)
+            cursor += audio.shape[1]
+            e_sec = round(cursor / float(master_sr), 3)
+            timeline.append(
+                TimelineSegment(
+                    start_sec=s_sec,
+                    end_sec=e_sec,
+                    track_a=t_a,
+                    track_b=t_b,
+                    strategy=strat,
+                    is_transition=is_tr,
+                    source_start_sec=round(src_start / float(master_sr), 3),
+                )
+            )
+
+        out_path = Path(output_path).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out_path), mastered.T, master_sr, subtype="PCM_24")
+        return MixRenderResult(
+            output_path=out_path,
+            sample_rate=master_sr,
+            duration_sec=round(mastered.shape[1] / float(master_sr), 3),
+            tracks_count=2,
+            transitions=[decision],
             timeline=timeline,
         )

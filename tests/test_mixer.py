@@ -8,10 +8,12 @@ import numpy as np
 
 from src.db import TrackMetadata
 from src.mixer import (
+    StemMixer,
     TransitionStrategy,
     align_beat_transient,
     apply_progressive_highpass,
     apply_progressive_lowpass,
+    apply_tempo_ramp,
     apply_vocal_reverb_echo,
     choose_transition_strategy,
     compute_beatmatch_rate,
@@ -217,6 +219,101 @@ class TestMixer(unittest.TestCase):
         fitted = fit_stem_gains(base, orig)
         for k, expected in true_gains.items():
             self.assertAlmostEqual(fitted[k], expected, places=2)
+
+    def test_apply_tempo_ramp_and_end_to_end_streaming_render(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        import soundfile as sf
+
+        from src.db import DatabaseManager, StemCacheRecord
+        from src.sequencer import SequencedStep
+
+        sr = 8000
+        sig = np.sin(np.linspace(0, 400, sr * 2, dtype=np.float32))[None, :].repeat(2, 0) * 0.2
+        ramped = apply_tempo_ramp(sig, sr, start_rate=1.04, end_rate=1.0)
+        self.assertEqual(ramped.shape[0], 2)
+        self.assertGreater(ramped.shape[1], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = DatabaseManager(root / "e2e.db")
+            steps: list[SequencedStep] = []
+            rng = np.random.default_rng(7)
+            for idx, (bpm, cam) in enumerate(((120.0, "8A"), (123.0, "8A")), start=1):
+                orig_path = root / f"track_{idx}.wav"
+                stem_dir = root / f"stems_{idx}"
+                stem_dir.mkdir()
+                n = sr * 20
+                parts = {
+                    k: (rng.normal(0, 0.05, size=(n, 2))).astype(np.float32)
+                    for k in ("vocals", "drums", "bass", "other")
+                }
+                orig = sum(parts.values())
+                sf.write(str(orig_path), orig, sr, subtype="PCM_24")
+                for k, arr in parts.items():
+                    sf.write(str(stem_dir / f"{k}.wav"), arr, sr, subtype="PCM_24")
+
+                meta = TrackMetadata(
+                    file_hash=f"h_{idx}",
+                    file_path=str(orig_path),
+                    file_name=orig_path.name,
+                    file_size_bytes=orig_path.stat().st_size,
+                    duration_sec=20.0,
+                    sample_rate=sr,
+                    bpm=bpm,
+                    beat_grid=[i * 0.5 for i in range(40)],
+                    downbeat_grid=[i * 2.0 for i in range(10)],
+                    rms_energy=0.15,
+                    key_musical="A minor",
+                    camelot_code=cam,
+                    intro_start_sec=0.0,
+                    intro_end_sec=4.0,
+                    outro_start_sec=14.0,
+                    outro_end_sec=20.0,
+                    vocal_ratio_intro=0.1,
+                    vocal_ratio_outro=0.2,
+                )
+                tid = db.upsert_track(meta)
+                db.upsert_stems_cache(
+                    StemCacheRecord(
+                        track_id=tid,
+                        file_hash=meta.file_hash,
+                        model_name="htdemucs",
+                        cache_dir=str(stem_dir),
+                        vocals_path=str(stem_dir / "vocals.wav"),
+                        drums_path=str(stem_dir / "drums.wav"),
+                        bass_path=str(stem_dir / "bass.wav"),
+                        other_path=str(stem_dir / "other.wav"),
+                        sample_rate=sr,
+                        normalized_peak_db=-1.0,
+                    )
+                )
+                saved = db.get_track_by_hash(meta.file_hash)
+                assert saved is not None
+                steps.append(SequencedStep(position=idx - 1, track=saved))
+
+            mixer = StemMixer(db)
+            out_wav = root / "master.wav"
+            res = mixer.render_mix(
+                steps,
+                out_wav,
+                strategy_overrides={("h_1", "h_2"): TransitionStrategy.FILTER_SWEEP},
+            )
+            self.assertTrue(out_wav.is_file())
+            self.assertEqual(res.transitions[0].strategy, TransitionStrategy.FILTER_SWEEP)
+            self.assertGreater(res.duration_sec, 10.0)
+            # stem_gains debe haberse cacheado en SQLite
+            rec1 = db.get_stems_by_hash("h_1")
+            assert rec1 is not None
+            self.assertIsNotNone(rec1.stem_gains)
+
+            prev_wav = root / "preview.wav"
+            prev_res = mixer.render_transition_preview(
+                steps[0], steps[1], prev_wav, strategy_override=TransitionStrategy.BASS_SWAP
+            )
+            self.assertTrue(prev_wav.is_file())
+            self.assertEqual(prev_res.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
 
 
 if __name__ == "__main__":
