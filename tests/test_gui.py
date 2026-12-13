@@ -12,6 +12,8 @@ from src.gui import (
     find_next_transition_time,
     format_mmss,
     get_neural_net_snapshot,
+    rebuild_plan_edges,
+    sample_real_stem_levels,
     slice_wav_from_second,
 )
 from src.mixer import TimelineSegment, TransitionStrategy
@@ -123,6 +125,51 @@ class TestGUIHelpers(unittest.TestCase):
         self.assertIn("gpu_pct", m)
         self.assertGreaterEqual(m["cpu_pct"], 0.0)
         self.assertGreaterEqual(m["ram_pct"], 0.0)
+
+    def test_rebuild_plan_edges_and_real_stem_levels(self) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        from src.db import StemCacheRecord
+
+        t1 = _track(1, "a.wav")
+        t2 = _track(2, "b.wav")
+        rebuilt = rebuild_plan_edges([t2, t1])
+        self.assertEqual([s.track.file_name for s in rebuilt], ["b.wav", "a.wav"])
+        self.assertIsNone(rebuilt[0].incoming_edge)
+        self.assertIsNotNone(rebuilt[1].incoming_edge)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = DatabaseManager(root / "vu.db")
+            tid = db.upsert_track(t1)
+            stem_dir = root / "stems"
+            stem_dir.mkdir()
+            sr = 8000
+            for name, amp in (("vocals", 0.25), ("drums", 0.10), ("bass", 0.0), ("other", 0.05)):
+                sf.write(
+                    str(stem_dir / f"{name}.wav"),
+                    np.ones((sr, 2), dtype=np.float32) * amp,
+                    sr,
+                    subtype="PCM_24",
+                )
+            db.upsert_stems_cache(
+                StemCacheRecord(
+                    track_id=tid,
+                    file_hash=t1.file_hash,
+                    model_name="htdemucs",
+                    cache_dir=str(stem_dir),
+                    vocals_path=str(stem_dir / "vocals.wav"),
+                    drums_path=str(stem_dir / "drums.wav"),
+                    bass_path=str(stem_dir / "bass.wav"),
+                    other_path=str(stem_dir / "other.wav"),
+                    sample_rate=sr,
+                    normalized_peak_db=-1.0,
+                )
+            )
+            levels = sample_real_stem_levels(db, t1.file_hash, 0.2)
+            self.assertGreater(levels["vocals"], levels["drums"])
+            self.assertEqual(levels["bass"], 0.0)
 
 
 if __name__ == "__main__":
