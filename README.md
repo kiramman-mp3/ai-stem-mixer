@@ -97,6 +97,7 @@ DJ/
 │   ├── separator.py         # Módulo 2: separación Demucs y normalización conjunta
 │   ├── sequencer.py         # Módulo 3: secuenciación por grafo Camelot/BPM/energía
 │   ├── mixer.py             # Módulo 4: motor DJ en streaming, Hot Cues y 5 cruces
+│   ├── dj_brain.py          # Red neuronal DeepDJTransitionNet (10.1M params, PyTorch)
 │   ├── main.py              # Módulo 5: CLI (scan, build-mix, status, gui)
 │   ├── player.py            # Reproductor streaming sounddevice (Play/Pause/Seek/Vol)
 │   ├── artwork.py           # Extractor de portadas FLAC/MP3 y vinilo fallback
@@ -106,6 +107,7 @@ DJ/
     ├── test_analyzer.py     # Pruebas unitarias de análisis DSP y Camelot
     ├── test_artwork.py      # Pruebas de extracción de portadas y fallback
     ├── test_db.py           # Pruebas de persistencia SQLite y caché de ganancias
+    ├── test_dj_brain.py     # Pruebas de arquitectura, gradientes y verificación IA
     ├── test_gui.py          # Pruebas de helpers de GUI, timeline y VU reales
     ├── test_main.py         # Pruebas de subcomandos CLI
     ├── test_mixer.py        # Pruebas DSP, 5 estrategias y render end-to-end
@@ -164,7 +166,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main status` | Muestra la tabla de pistas indexadas, BPM, Camelot y estado de stems cacheados. |
 | `python -m src.main build-mix <salida.wav>` | Secuencia la playlist y exporta el set maestro en `.wav` o `.flac`. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 40 pruebas unitarias y de integración. |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 43 pruebas unitarias y de integración. |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -207,7 +209,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 50 |
+| Johan Rodríguez | 54 |
 
 ---
 

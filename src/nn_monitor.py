@@ -1,7 +1,8 @@
-"""Ventana dedicada para visualizar gráficos y uso de la red neuronal Demucs."""
+"""Ventana dedicada para visualizar y verificar las redes neuronales (Demucs + DeepDJNet)."""
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from collections import deque
 from typing import Any, Callable
@@ -15,6 +16,7 @@ COLOR_CPU = "#38bdf8"
 COLOR_RAM = "#f472b6"
 COLOR_GPU = "#22c55e"
 COLOR_WARN = "#f59e0b"
+COLOR_AI = "#a855f7"
 
 
 def sample_system_metrics() -> dict[str, Any]:
@@ -55,26 +57,33 @@ def sample_system_metrics() -> dict[str, Any]:
 
 
 class NeuralNetworkMonitorWindow(tk.Toplevel):
-    """Ventana secundaria con arquitectura htdemucs, CPU/RAM/GPU y energía por stem."""
+    """Ventana secundaria con arquitectura Demucs + DeepDJNet, CPU/RAM/GPU y VU por stem."""
 
     def __init__(
         self,
         parent: tk.Tk,
         state_provider: Callable[[], dict[str, Any]],
+        on_verify: Callable[[Callable[[str], None]], None] | None = None,
+        on_train: Callable[[Callable[[str], None]], None] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.title("Monitor de Red Neuronal — Hybrid Transformer Demucs")
-        self.geometry("780x620")
-        self.minsize(680, 540)
+        self.title("Monitor de Redes Neuronales — Demucs + DeepDJTransitionNet")
+        self.geometry("860x740")
+        self.minsize(740, 640)
         self.configure(bg=BG_DARK)
         self._state_provider = state_provider
+        self._on_verify = on_verify
+        self._on_train = on_train
         self._closed = False
 
         self._cpu_hist: deque[float] = deque([0.0] * 60, maxlen=60)
         self._ram_hist: deque[float] = deque([0.0] * 60, maxlen=60)
         self._gpu_hist: deque[float] = deque([0.0] * 60, maxlen=60)
 
-        self.header_var = tk.StringVar(value="htdemucs · Inicializando...")
+        self.header_var = tk.StringVar(value="Demucs + DeepDJNet · Inicializando...")
+        self.verify_var = tk.StringVar(
+            value="Pulsa 'Verificar Redes' para comprobar pesos y flujo."
+        )
         self.metrics_var = tk.StringVar(value="CPU: --%  |  RAM: --%  |  GPU: --")
 
         self._build_ui()
@@ -83,47 +92,77 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
 
     def _build_ui(self) -> None:
         top = tk.Frame(self, bg=BG_CARD, padx=14, pady=10)
-        top.pack(fill=tk.X, padx=12, pady=(12, 8))
+        top.pack(fill=tk.X, padx=12, pady=(12, 6))
 
+        top_row = tk.Frame(top, bg=BG_CARD)
+        top_row.pack(fill=tk.X)
         tk.Label(
-            top,
-            text="MONITOR DE RED NEURONAL (HTDEMUCS)",
+            top_row,
+            text="MONITOR DE REDES NEURONALES (DEMUCS + DEEP-DJ-NET)",
             bg=BG_CARD,
             fg=COLOR_GPU,
             font=("Segoe UI", 11, "bold"),
-        ).pack(anchor="w")
+        ).pack(side=tk.LEFT)
+
+        if self._on_train is not None:
+            tk.Button(
+                top_row,
+                text="Entrenar DeepDJNet",
+                command=self._handle_train,
+                bg="#7c3aed",
+                fg=FG_PRIMARY,
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side=tk.RIGHT, padx=(6, 0))
+
+        if self._on_verify is not None:
+            tk.Button(
+                top_row,
+                text="Verificar Redes",
+                command=self._handle_verify,
+                bg="#0f766e",
+                fg=FG_PRIMARY,
+                relief=tk.FLAT,
+                padx=8,
+                pady=3,
+                cursor="hand2",
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side=tk.RIGHT)
+
         tk.Label(
-            top,
-            textvariable=self.header_var,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9),
+            top, textvariable=self.header_var, bg=BG_CARD, fg=FG_PRIMARY, font=("Segoe UI", 9)
+        ).pack(anchor="w", pady=(4, 0))
+        tk.Label(
+            top, textvariable=self.verify_var, bg=BG_CARD, fg=COLOR_WARN, font=("Consolas", 8)
         ).pack(anchor="w", pady=(2, 0))
 
-        # 1. Diagrama de arquitectura htdemucs
-        arch_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=10)
+        # 1. Diagrama Demucs + Activaciones DeepDJNet
+        arch_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=8)
         arch_card.pack(fill=tk.X, padx=12, pady=4)
         tk.Label(
             arch_card,
-            text="ARQUITECTURA DE SEPARACIÓN EN 4 STEMS",
+            text="RED 1: DEMUCS (SEPARACIÓN) · RED 2: DEEP-DJ-NET (TRANSFORMER + RESNET)",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+        ).pack(anchor="w", pady=(0, 4))
         self.arch_canvas = tk.Canvas(
             arch_card,
-            height=130,
+            height=225,
             bg=BG_DARK,
             highlightthickness=0,
         )
         self.arch_canvas.pack(fill=tk.X)
 
         # 2. Gráfico en tiempo real CPU / RAM / GPU
-        chart_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=10)
+        chart_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=8)
         chart_card.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
 
         chart_head = tk.Frame(chart_card, bg=BG_CARD)
-        chart_head.pack(fill=tk.X, pady=(0, 6))
+        chart_head.pack(fill=tk.X, pady=(0, 4))
         tk.Label(
             chart_head,
             text="USO DE CÓMPUTO EN TIEMPO REAL",
@@ -141,42 +180,66 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
 
         self.usage_canvas = tk.Canvas(
             chart_card,
-            height=180,
+            height=155,
             bg=BG_DARK,
             highlightthickness=0,
         )
         self.usage_canvas.pack(fill=tk.BOTH, expand=True)
 
-        # 3. Medidor de energía por stem separado
-        stem_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=10)
+        # 3. Medidor real de energía por stem separado
+        stem_card = tk.Frame(self, bg=BG_CARD, padx=12, pady=8)
         stem_card.pack(fill=tk.X, padx=12, pady=(4, 12))
         tk.Label(
             stem_card,
-            text="ACTIVIDAD DE STEMS SEPARADOS (VOCALS / DRUMS / BASS / OTHER)",
+            text="VU METERS REALES POR STEM (VOCALS / DRUMS / BASS / OTHER)",
             bg=BG_CARD,
             fg=FG_MUTED,
             font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
+        ).pack(anchor="w", pady=(0, 4))
         self.stem_canvas = tk.Canvas(
             stem_card,
-            height=110,
+            height=108,
             bg=BG_DARK,
             highlightthickness=0,
         )
         self.stem_canvas.pack(fill=tk.X)
 
-    def _draw_architecture(self, is_active: bool) -> None:
+    def _set_verify_msg(self, msg: str) -> None:
+        if not self._closed:
+            self.after(0, lambda: self.verify_var.set(msg))
+
+    def _handle_verify(self) -> None:
+        if self._on_verify is None:
+            return
+        self.verify_var.set("Verificando construcción, parámetros y gradientes...")
+        threading.Thread(
+            target=lambda: self._on_verify(self._set_verify_msg),
+            daemon=True,
+        ).start()
+
+    def _handle_train(self) -> None:
+        if self._on_train is None:
+            return
+        self.verify_var.set("Entrenando DeepDJTransitionNet (~9.7M parámetros)...")
+        threading.Thread(
+            target=lambda: self._on_train(self._set_verify_msg),
+            daemon=True,
+        ).start()
+
+    def _draw_architecture(self, state: dict[str, Any]) -> None:
         c = self.arch_canvas
         c.delete("all")
-        w = max(c.winfo_width(), 640)
+        w = max(c.winfo_width(), 720)
+        is_active = bool(state.get("busy", False) or state.get("playing", False))
         node_fill = "#163529" if is_active else BG_ELEVATED
         node_outline = COLOR_GPU if is_active else "#334155"
 
+        # Mitad superior: Demucs
         boxes = [
-            (20, 42, 135, 88, "Audio\nEstéreo"),
-            (175, 16, 305, 56, "Rama STFT\n(Frecuencia)"),
-            (175, 74, 305, 114, "Rama Wave\n(Temporal)"),
-            (350, 38, 495, 92, "Cross-Transformer\n(htdemucs)"),
+            (18, 28, 125, 68, "Audio\nEstéreo"),
+            (160, 8, 280, 44, "Rama STFT\n(Frecuencia)"),
+            (160, 54, 280, 90, "Rama Wave\n(Temporal)"),
+            (320, 24, 465, 74, f"Cross-Transformer\n({state.get('model', 'htdemucs')})"),
         ]
         for x1, y1, x2, y2, text in boxes:
             c.create_rectangle(x1, y1, x2, y2, fill=node_fill, outline=node_outline, width=2)
@@ -189,40 +252,88 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
                 justify=tk.CENTER,
             )
 
-        # Conexiones
         line_col = COLOR_GPU if is_active else "#475569"
         for coords in (
-            (135, 65, 175, 36),
-            (135, 65, 175, 94),
-            (305, 36, 350, 60),
-            (305, 94, 350, 70),
+            (125, 48, 160, 26),
+            (125, 48, 160, 72),
+            (280, 26, 320, 44),
+            (280, 72, 320, 54),
         ):
             c.create_line(*coords, fill=line_col, width=2, arrow=tk.LAST)
 
         stems = [
-            ("Vocals", COLOR_RAM, 10),
-            ("Drums", COLOR_CPU, 40),
-            ("Bass", COLOR_WARN, 70),
-            ("Other", COLOR_GPU, 100),
+            ("Vocals", COLOR_RAM, 6),
+            ("Drums", COLOR_CPU, 30),
+            ("Bass", COLOR_WARN, 54),
+            ("Other", COLOR_GPU, 78),
         ]
-        out_x = min(w - 110, 560)
+        out_x = min(w - 115, 535)
         for label, col, y in stems:
-            c.create_line(495, 65, out_x, y + 10, fill=col, width=2, arrow=tk.LAST)
-            c.create_rectangle(out_x, y, out_x + 95, y + 20, fill=BG_ELEVATED, outline=col, width=1)
+            c.create_line(465, 49, out_x, y + 9, fill=col, width=2, arrow=tk.LAST)
+            c.create_rectangle(out_x, y, out_x + 95, y + 18, fill=BG_ELEVATED, outline=col, width=1)
+            c.create_text(out_x + 48, y + 9, text=label, fill=col, font=("Segoe UI", 8, "bold"))
+
+        # Separador visual
+        c.create_line(14, 108, w - 14, 108, fill="#1e293b", dash=(4, 4))
+
+        # Mitad inferior: DeepDJTransitionNet (~9.7M parámetros) + probabilidades
+        dj_params = int(state.get("dj_params", 0))
+        acts: list[float] = list(state.get("dj_activations", [0.35] * 7))
+        probs: dict[str, float] = dict(state.get("dj_probs", {}))
+        rew = state.get("dj_reward")
+
+        title = f"DeepDJTransitionNet ({dj_params:,} parámetros)"
+        if rew is not None:
+            title += f"  |  Reward predicho: {rew:.2f}"
+        c.create_text(18, 122, text=title, fill=COLOR_AI, anchor="w", font=("Segoe UI", 8, "bold"))
+
+        layer_labels = ["Tr-3L", "Ctx", "Fus", "Res1", "Res2", "Res3", "Out"]
+        lx_start = 24
+        lx_gap = 64
+        for idx, lbl in enumerate(layer_labels):
+            act = acts[idx] if idx < len(acts) else 0.3
+            cx = lx_start + idx * lx_gap
+            if idx > 0:
+                c.create_line(cx - lx_gap + 20, 174, cx - 20, 174, fill="#4c1d95", width=2)
+            for row_i, cy in enumerate((148, 174, 200)):
+                r = 8 if row_i == 1 else 6
+                intensity = max(0.2, min(1.0, act * (1.0 if row_i == 1 else 0.8)))
+                fill_col = COLOR_AI if intensity > 0.55 else "#3b1d5e"
+                c.create_oval(
+                    cx - r, cy - r, cx + r, cy + r, fill=fill_col, outline=COLOR_CPU, width=1
+                )
+            c.create_text(cx, 216, text=lbl, fill=FG_MUTED, font=("Consolas", 7))
+
+        # Barras de probabilidad de las 5 estrategias DJ
+        px = min(w - 220, 485)
+        bar_w = max(80, w - px - 60)
+        strat_names = ("bass_swap", "stem_swap", "acapella_out", "drum_roll_cut", "filter_sweep")
+        for s_i, s_name in enumerate(strat_names):
+            y = 128 + s_i * 18
+            p = float(probs.get(s_name, 0.0))
             c.create_text(
-                out_x + 48,
-                y + 10,
-                text=label,
-                fill=col,
-                font=("Segoe UI", 8, "bold"),
+                px - 6, y + 6, text=s_name, fill=FG_MUTED, anchor="e", font=("Consolas", 7)
+            )
+            c.create_rectangle(px, y, px + bar_w, y + 11, fill=BG_ELEVATED, outline="")
+            if p > 0.01:
+                c.create_rectangle(
+                    px, y, px + max(2, int(bar_w * p)), y + 11, fill=COLOR_AI, outline=""
+                )
+            c.create_text(
+                px + bar_w + 6,
+                y + 6,
+                text=f"{int(p * 100):2d}%",
+                fill=FG_PRIMARY,
+                anchor="w",
+                font=("Consolas", 7),
             )
 
     def _draw_usage_chart(self) -> None:
         c = self.usage_canvas
         c.delete("all")
         w = max(c.winfo_width(), 640)
-        h = max(c.winfo_height(), 160)
-        pad_l, pad_r, pad_t, pad_b = 34, 14, 12, 22
+        h = max(c.winfo_height(), 145)
+        pad_l, pad_r, pad_t, pad_b = 34, 14, 10, 22
         plot_w = max(10, w - pad_l - pad_r)
         plot_h = max(10, h - pad_t - pad_b)
 
@@ -245,7 +356,6 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         plot_series(self._cpu_hist, COLOR_CPU)
         plot_series(self._gpu_hist, COLOR_GPU)
 
-        # Leyenda
         legend_font = ("Segoe UI", 8, "bold")
         c.create_text(pad_l + 30, h - 10, text="■ CPU", fill=COLOR_CPU, font=legend_font)
         c.create_text(pad_l + 90, h - 10, text="■ RAM", fill=COLOR_RAM, font=legend_font)
@@ -256,10 +366,10 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         c.delete("all")
         w = max(c.winfo_width(), 640)
         bars = [
-            ("VOCALS", stem_levels.get("vocals", 0.0), COLOR_RAM, 12),
-            ("DRUMS", stem_levels.get("drums", 0.0), COLOR_CPU, 38),
-            ("BASS", stem_levels.get("bass", 0.0), COLOR_WARN, 64),
-            ("OTHER", stem_levels.get("other", 0.0), COLOR_GPU, 90),
+            ("VOCALS", stem_levels.get("vocals", 0.0), COLOR_RAM, 10),
+            ("DRUMS", stem_levels.get("drums", 0.0), COLOR_CPU, 35),
+            ("BASS", stem_levels.get("bass", 0.0), COLOR_WARN, 60),
+            ("OTHER", stem_levels.get("other", 0.0), COLOR_GPU, 85),
         ]
         bar_max_w = max(60, w - 160)
         for label, level, col, y in bars:
@@ -287,9 +397,9 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
 
         state = self._state_provider()
         self.header_var.set(
-            f"Modelo: {state.get('model', 'htdemucs')}  |  "
+            f"Demucs: {state.get('model', 'htdemucs')}  |  "
+            f"DeepDJNet: {int(state.get('dj_params', 0)):,} params  |  "
             f"Dispositivo: {str(state.get('device', 'cpu')).upper()}  |  "
-            f"Estado: {state.get('status', 'Inactivo')}  |  "
             f"Caché: {state.get('cached', 0)}/{state.get('total', 0)}"
         )
         self.metrics_var.set(
@@ -298,7 +408,7 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
             f"GPU: {metrics['gpu_label']}"
         )
 
-        self._draw_architecture(bool(state.get("busy", False) or state.get("playing", False)))
+        self._draw_architecture(state)
         self._draw_usage_chart()
         self._draw_stem_bars(state.get("stem_levels", {}))
 
