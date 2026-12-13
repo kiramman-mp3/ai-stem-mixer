@@ -21,5 +21,6 @@ MAX_OUTRO_BARS: int = 32
 
 # Parámetros de separación de stems
 DEFAULT_DEMUCS_MODEL: str = "htdemucs"
+AVAILABLE_DEMUCS_MODELS: tuple[str, ...] = ("htdemucs", "htdemucs_ft")
 STEM_NAMES: tuple[str, ...] = ("vocals", "drums", "bass", "other")
 STEM_TARGET_PEAK_DB: float = -1.0
