@@ -13,7 +13,7 @@ import numpy as np
 
 from src.config import BEATS_PER_BAR
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
-from src.sequencer import SequencedStep, TransitionEdge
+from src.sequencer import SequencedStep, TransitionEdge, compute_energy_level
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,7 @@ class TransitionDecision:
     strategy: TransitionStrategy
     stretch_rate: float
     transition_bars: int
+    predicted_reward: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -751,6 +752,9 @@ def render_transition_window(
     bar_samples: int,
     harmonic_compatible: bool = True,
     bpm_a: float = 120.0,
+    swap_point_ratio: float | None = None,
+    ducking_depth: float = 0.55,
+    filter_intensity: float = 1.0,
 ) -> np.ndarray:
     """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
@@ -797,9 +801,10 @@ def render_transition_window(
     fade_out_eq, fade_in_eq = _equal_power_fades(mix_len)
     # El ducking se libera al final para que B termine al 100% (sin salto al cuerpo de B)
     duck_raw = compute_vocal_ducking_envelope(
-        stems_a["vocals"][:, :mix_len], sample_rate, depth=0.55
+        stems_a["vocals"][:, :mix_len], sample_rate, depth=float(np.clip(ducking_depth, 0.2, 0.75))
     )
     duck_b_by_vox_a = 1.0 - (1.0 - duck_raw) * _linear_fade(mix_len, 1.0, 0.0)
+    filt_scale = float(np.clip(filter_intensity, 0.35, 1.0))
     # Excepción armónica suave: si no son compatibles, atenuar melodía/voz de A en la 1ra mitad
     harm_ramp = max(2048, mix_len // 4)
     harm_mute_a = (
@@ -907,7 +912,8 @@ def render_transition_window(
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
     # Estrategia 1: Blend / EQ Mix (sin dos bajos simultáneos)
-    swap_point = max(1, int(mix_len * 0.65))
+    ratio = float(np.clip(swap_point_ratio, 0.42, 0.78)) if swap_point_ratio is not None else 0.65
+    swap_point = max(1, int(mix_len * ratio))
     bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=2048)
     bass_mask_b = 1.0 - bass_mask_a
 
@@ -915,27 +921,27 @@ def render_transition_window(
         stems_a["drums"][:, :mix_len],
         sample_rate,
         start_cutoff_hz=16000.0,
-        end_cutoff_hz=450.0,
+        end_cutoff_hz=max(280.0, 450.0 / filt_scale),
         num_slices=16,
     )
     other_a_filt = apply_progressive_lowpass(
         stems_a["other"][:, :mix_len],
         sample_rate,
         start_cutoff_hz=15000.0,
-        end_cutoff_hz=350.0,
+        end_cutoff_hz=max(240.0, 350.0 / filt_scale),
         num_slices=16,
     ) * harm_mute_a
     drums_b_filt = apply_progressive_highpass(
         stems_b["drums"][:, :mix_len],
         sample_rate,
-        start_cutoff_hz=800.0,
+        start_cutoff_hz=max(220.0, 800.0 * filt_scale),
         end_cutoff_hz=30.0,
         num_slices=16,
     )
     other_b_filt = apply_progressive_highpass(
         stems_b["other"][:, :mix_len],
         sample_rate,
-        start_cutoff_hz=650.0,
+        start_cutoff_hz=max(200.0, 650.0 * filt_scale),
         end_cutoff_hz=35.0,
         num_slices=16,
     )
@@ -962,8 +968,9 @@ def render_transition_window(
 class StemMixer:
     """Motor de renderizado que ensambla la playlist usando stems cacheados."""
 
-    def __init__(self, db: DatabaseManager) -> None:
+    def __init__(self, db: DatabaseManager, brain: Any | None = None) -> None:
         self.db = db
+        self.brain = brain
 
     @staticmethod
     def _load_stems_from_cache(record: StemCacheRecord) -> tuple[dict[str, np.ndarray], int]:
@@ -1110,23 +1117,71 @@ class StemMixer:
         cue_out_a = find_highlight_cue_out(stems_a, master_sr, track_a, prev_offset, est_trans)
         cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
 
-        if strategy_override is not None:
+        probe_a = self._slice_stems(
+            stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
+        )
+        probe_b = self._slice_stems(
+            stems_b, cue_in_b_raw, min(b_len, cue_in_b_raw + bar_samples * 8)
+        )
+        full_a_rms = max(1e-6, stem_rms(self._sum_stems(probe_a)))
+        full_b_rms = max(1e-6, stem_rms(self._sum_stems(probe_b)))
+        vox_a_rms = stem_rms(probe_a["vocals"])
+        vox_b_rms = stem_rms(probe_b["vocals"])
+
+        swap_ratio: float | None = None
+        duck_depth = 0.55
+        filt_intensity = 1.0
+        predicted_reward: float | None = None
+
+        if self.brain is not None:
+            from src.dj_brain import build_context_vector, extract_stem_energy_matrix
+
+            edge = step_b.incoming_edge
+            can_bm = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
+            bm_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
+            ctx_vec = build_context_vector(
+                bpm_a=track_a.bpm,
+                bpm_b=track_b.bpm,
+                beatmatch_rate=bm_rate,
+                can_beatmatch=can_bm,
+                camelot_dist=0.0 if edge is None else edge.camelot_distance,
+                harmonic_ok=True if edge is None else edge.harmonic_compatible,
+                energy_a=compute_energy_level(track_a.rms_energy),
+                energy_b=compute_energy_level(track_b.rms_energy),
+                vox_a_ratio=vox_a_rms / full_a_rms,
+                vox_b_ratio=vox_b_rms / full_b_rms,
+                drums_a_ratio=stem_rms(probe_a["drums"]) / full_a_rms,
+                drums_b_ratio=stem_rms(probe_b["drums"]) / full_b_rms,
+                bass_a_ratio=stem_rms(probe_a["bass"]) / full_a_rms,
+                bass_b_ratio=stem_rms(probe_b["bass"]) / full_b_rms,
+                rms_ratio_b_to_a=track_b.rms_energy / max(track_a.rms_energy, 1e-6),
+                prev_strategy=None if prev_strategy is None else prev_strategy.value,
+            )
+            pred = self.brain.predict(
+                extract_stem_energy_matrix(probe_a),
+                extract_stem_energy_matrix(probe_b),
+                ctx_vec,
+            )
+            swap_ratio = pred.swap_point
+            duck_depth = pred.ducking_depth
+            filt_intensity = pred.filter_intensity
+            predicted_reward = pred.predicted_reward
+            strategy = (
+                strategy_override
+                if strategy_override is not None
+                else TransitionStrategy(pred.strategy_name)
+            )
+        elif strategy_override is not None:
             strategy = strategy_override
         else:
-            probe_a = self._slice_stems(
-                stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
-            )
-            probe_b = self._slice_stems(
-                stems_b, cue_in_b_raw, min(b_len, cue_in_b_raw + bar_samples * 8)
-            )
             strategy = choose_transition_strategy(
                 track_a,
                 track_b,
                 step_b.incoming_edge,
-                vocals_a_rms=stem_rms(probe_a["vocals"]),
-                full_a_rms=stem_rms(self._sum_stems(probe_a)),
-                vocals_b_rms=stem_rms(probe_b["vocals"]),
-                full_b_rms=stem_rms(self._sum_stems(probe_b)),
+                vocals_a_rms=vox_a_rms,
+                full_a_rms=full_a_rms,
+                vocals_b_rms=vox_b_rms,
+                full_b_rms=full_b_rms,
                 prev_strategy=prev_strategy,
             )
 
@@ -1188,6 +1243,9 @@ class StemMixer:
             bar_samples,
             harmonic_compatible=harmonic_ok,
             bpm_a=track_a.bpm,
+            swap_point_ratio=swap_ratio,
+            ducking_depth=duck_depth,
+            filter_intensity=filt_intensity,
         )
 
         extra_b = (
@@ -1215,6 +1273,7 @@ class StemMixer:
             strategy=strategy,
             stretch_rate=stretch_rate,
             transition_bars=trans_bars,
+            predicted_reward=predicted_reward,
         )
         return outro_start_idx, transition_audio, ramp_audio, next_offset, decision
 

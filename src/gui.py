@@ -15,12 +15,14 @@ from PIL import ImageTk
 from src.analyzer import AudioAnalyzer
 from src.artwork import load_cover_image
 from src.config import (
+    AVAILABLE_DEMUCS_MODELS,
     DATA_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
 )
 from src.db import DatabaseManager, TrackMetadata
+from src.dj_brain import DJBrainService, verify_neural_networks
 from src.mixer import MixRenderResult, StemMixer, TimelineSegment, TransitionStrategy
 from src.nn_monitor import NeuralNetworkMonitorWindow
 from src.player import RealtimeAudioPlayer, compute_waveform_peaks
@@ -168,6 +170,7 @@ class StemMixerGUI:
         self.db = DatabaseManager(db_path)
         self.cache_dir = Path(cache_dir)
         self.model_name = DEFAULT_DEMUCS_MODEL
+        self._brain = DJBrainService()
 
         self.root = tk.Tk()
         self.root.title("AI Stem-Mixer — Studio DJ Automático")
@@ -194,6 +197,7 @@ class StemMixerGUI:
         }
 
         self.folder_var = tk.StringVar(value=str(Path.cwd() / "music_test"))
+        self.model_var = tk.StringVar(value=DEFAULT_DEMUCS_MODEL)
         self.device_var = tk.StringVar(value="auto")
         self.strategy_var = tk.StringVar(value="auto")
         self.volume_var = tk.DoubleVar(value=85.0)
@@ -485,10 +489,20 @@ class StemMixerGUI:
             textvariable=self.device_var,
             values=("auto", "cuda", "mps", "cpu"),
             state="readonly",
-            width=7,
+            width=6,
         )
         device_menu.pack(side=tk.RIGHT)
         device_menu.bind("<<ComboboxSelected>>", lambda _e: self._refresh_library_and_nn())
+
+        model_menu = ttk.Combobox(
+            nn_header,
+            textvariable=self.model_var,
+            values=AVAILABLE_DEMUCS_MODELS,
+            state="readonly",
+            width=11,
+        )
+        model_menu.pack(side=tk.RIGHT, padx=(0, 4))
+        model_menu.bind("<<ComboboxSelected>>", self._on_model_changed)
 
         self._make_btn(
             nn_header,
@@ -746,7 +760,7 @@ class StemMixerGUI:
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db)
+                mixer = StemMixer(local_db, brain=self._brain)
                 res = mixer.render_transition_preview(
                     step_a, step_b, out_wav, strategy_override=override
                 )
@@ -833,7 +847,7 @@ class StemMixerGUI:
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db)
+                mixer = StemMixer(local_db, brain=self._brain)
                 result = mixer.render_mix(
                     plan_copy,
                     out_path,
@@ -1016,16 +1030,47 @@ class StemMixerGUI:
                 return self._plan[idx + 1].track
         return None
 
+    def _on_model_changed(self, _event: tk.Event[Any]) -> None:
+        self.model_name = self.model_var.get()
+        self._refresh_library_and_nn(keep_order=True)
+        self._log(f"[Demucs] Modelo seleccionado: {self.model_name}")
+
+    def _run_verify_networks(self, report_cb: Any) -> None:
+        rep = verify_neural_networks(
+            weights_path=self._brain.weights_path,
+            demucs_model=self.model_name,
+        )
+        self._events.put(("log", f"[Verificación IA] {rep.summary}"))
+        report_cb(rep.summary)
+
+    def _run_train_brain(self, report_cb: Any) -> None:
+        try:
+            rep = self._brain.train_curriculum(epochs=14, num_samples=1024)
+            msg = (
+                f"Entrenamiento OK ({rep.param_count:,} params) | "
+                f"loss={rep.train_loss:.4f} | val_acc={rep.val_accuracy * 100:.1f}%"
+            )
+            self._events.put(("log", f"[DeepDJNet] {msg}"))
+            report_cb(msg)
+        except Exception as exc:
+            report_cb(f"Error entrenando DeepDJNet: {exc}")
+
     def _open_nn_monitor(self) -> None:
         if self._nn_window is not None and self._nn_window.winfo_exists():
             self._nn_window.lift()
             self._nn_window.focus_force()
             return
-        self._nn_window = NeuralNetworkMonitorWindow(self.root, self._get_nn_monitor_state)
+        self._nn_window = NeuralNetworkMonitorWindow(
+            self.root,
+            self._get_nn_monitor_state,
+            on_verify=self._run_verify_networks,
+            on_train=self._run_train_brain,
+        )
 
     def _get_nn_monitor_state(self) -> dict[str, Any]:
         preferred = None if self.device_var.get() == "auto" else self.device_var.get()
         snap = get_neural_net_snapshot(self.db, self.model_name, preferred)
+        last = self._brain.last_prediction
         return {
             "model": snap["model"],
             "device": snap["device"],
@@ -1035,6 +1080,10 @@ class StemMixerGUI:
             "busy": self._busy,
             "playing": self._player.is_playing,
             "stem_levels": dict(self._current_stem_levels),
+            "dj_params": self._brain.param_count,
+            "dj_activations": last.layer_activations if last else [0.35] * 7,
+            "dj_probs": last.probabilities if last else {},
+            "dj_reward": last.predicted_reward if last else None,
         }
 
     def _poll_ui_loop(self) -> None:
