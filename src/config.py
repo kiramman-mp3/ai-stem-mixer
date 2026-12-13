@@ -1,0 +1,25 @@
+"""Configuración centralizada y constantes DSP para AI Stem-Mixer."""
+
+from pathlib import Path
+
+PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
+DATA_DIR: Path = PROJECT_ROOT / "data"
+DEFAULT_DB_PATH: Path = DATA_DIR / "library.db"
+DEFAULT_STEMS_CACHE_DIR: Path = DATA_DIR / "stems_cache"
+
+SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".flac", ".wav"})
+
+# Parámetros de análisis DSP
+ANALYSIS_SAMPLE_RATE: int = 22050
+MIN_BPM: float = 70.0
+MAX_BPM: float = 165.0
+BEATS_PER_BAR: int = 4
+DEFAULT_INTRO_BARS: int = 16
+MAX_INTRO_BARS: int = 32
+DEFAULT_OUTRO_BARS: int = 16
+MAX_OUTRO_BARS: int = 32
+
+# Parámetros de separación de stems
+DEFAULT_DEMUCS_MODEL: str = "htdemucs"
+STEM_NAMES: tuple[str, ...] = ("vocals", "drums", "bass", "other")
+STEM_TARGET_PEAK_DB: float = -1.0

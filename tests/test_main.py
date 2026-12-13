@@ -1,0 +1,131 @@
+"""Pruebas unitarias para el Módulo 5 (`src/main.py`)."""
+
+from __future__ import annotations
+
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
+from src.main import main
+from src.mixer import MixRenderResult
+
+
+def _seed_track_with_stems(db: DatabaseManager, root: Path, name: str = "song.wav") -> None:
+    audio = root / name
+    audio.write_bytes(b"audio")
+    track = TrackMetadata(
+        file_hash=f"hash_{name}",
+        file_path=str(audio),
+        file_name=name,
+        file_size_bytes=5,
+        duration_sec=120.0,
+        sample_rate=44100,
+        bpm=124.0,
+        beat_grid=[0.0, 0.48],
+        downbeat_grid=[0.0],
+        rms_energy=0.2,
+        key_musical="A minor",
+        camelot_code="8A",
+        intro_start_sec=0.0,
+        intro_end_sec=16.0,
+        outro_start_sec=100.0,
+        outro_end_sec=120.0,
+        vocal_ratio_intro=0.1,
+        vocal_ratio_outro=0.1,
+    )
+    track_id = db.upsert_track(track)
+    stem_dir = root / "stems" / f"hash_{name}"
+    stem_dir.mkdir(parents=True, exist_ok=True)
+    for s in ("vocals", "drums", "bass", "other"):
+        (stem_dir / f"{s}.wav").write_bytes(b"RIFF")
+
+    db.upsert_stems_cache(
+        StemCacheRecord(
+            track_id=track_id,
+            file_hash=f"hash_{name}",
+            model_name="htdemucs",
+            cache_dir=str(stem_dir),
+            vocals_path=str(stem_dir / "vocals.wav"),
+            drums_path=str(stem_dir / "drums.wav"),
+            bass_path=str(stem_dir / "bass.wav"),
+            other_path=str(stem_dir / "other.wav"),
+            sample_rate=44100,
+            normalized_peak_db=-1.0,
+        )
+    )
+
+
+class TestCLI(unittest.TestCase):
+    def test_status_empty_and_populated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["--db", str(db_path), "status"])
+            self.assertEqual(rc, 0)
+            self.assertIn("Pistas indexadas: 0", buf.getvalue())
+
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "track_a.wav")
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = main(["--db", str(db_path), "status"])
+            self.assertEqual(rc2, 0)
+            self.assertIn("track_a.wav", buf2.getvalue())
+            self.assertIn("1/1", buf2.getvalue())
+
+    def test_scan_command_invokes_analyzer_and_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            music_dir = root / "music"
+            music_dir.mkdir()
+
+            with (
+                patch("src.main.AudioAnalyzer.scan_directory") as mock_scan,
+                patch("src.main.StemSeparator.process_pending_tracks") as mock_sep,
+            ):
+                mock_scan.return_value = type(
+                    "S", (), {"total_files": 1, "analyzed": 1, "skipped_cached": 0, "failed": 0}
+                )()
+                mock_sep.return_value = type(
+                    "S", (), {"total_tracks": 1, "separated": 1, "skipped_cached": 0, "failed": 0}
+                )()
+                rc = main(["--db", str(db_path), "scan", str(music_dir)])
+
+            self.assertEqual(rc, 0)
+            mock_scan.assert_called_once()
+            mock_sep.assert_called_once()
+
+    def test_build_mix_command_invokes_mixer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            out_wav = root / "set.wav"
+
+            with patch("src.main.StemMixer.render_mix") as mock_render:
+                mock_render.return_value = MixRenderResult(
+                    output_path=out_wav,
+                    sample_rate=44100,
+                    duration_sec=200.0,
+                    tracks_count=2,
+                    transitions=[],
+                )
+                rc = main(["--db", str(db_path), "build-mix", str(out_wav)])
+
+            self.assertEqual(rc, 0)
+            mock_render.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

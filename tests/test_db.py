@@ -1,0 +1,99 @@
+"""Pruebas unitarias para la capa de persistencia SQLite (`src/db.py`)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
+
+
+def _sample_track(file_hash: str = "abc123", file_path: str = "/music/song.wav") -> TrackMetadata:
+    return TrackMetadata(
+        file_hash=file_hash,
+        file_path=file_path,
+        file_name=Path(file_path).name,
+        file_size_bytes=1024,
+        duration_sec=180.0,
+        sample_rate=44100,
+        bpm=124.0,
+        beat_grid=[0.0, 0.4839, 0.9677],
+        downbeat_grid=[0.0, 1.9355],
+        rms_energy=0.18,
+        key_musical="A minor",
+        camelot_code="8A",
+        intro_start_sec=0.0,
+        intro_end_sec=30.96,
+        outro_start_sec=149.04,
+        outro_end_sec=180.0,
+        vocal_ratio_intro=0.12,
+        vocal_ratio_outro=0.25,
+    )
+
+
+class TestDatabaseManager(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = DatabaseManager(Path(self._tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_upsert_and_fetch_track(self) -> None:
+        track = _sample_track()
+        track_id = self.db.upsert_track(track)
+        self.assertGreater(track_id, 0)
+
+        fetched = self.db.get_track_by_hash("abc123")
+        self.assertIsNotNone(fetched)
+        assert fetched is not None
+        self.assertEqual(fetched.camelot_code, "8A")
+        self.assertEqual(fetched.beat_grid, [0.0, 0.4839, 0.9677])
+
+        by_path = self.db.get_track_by_path("/music/song.wav")
+        self.assertIsNotNone(by_path)
+        assert by_path is not None
+        self.assertEqual(by_path.id, track_id)
+
+    def test_upsert_stems_and_pending_query(self) -> None:
+        t1_id = self.db.upsert_track(_sample_track("hash1", "/music/a.wav"))
+        self.db.upsert_track(_sample_track("hash2", "/music/b.wav"))
+
+        pending = self.db.list_tracks_without_stems("htdemucs")
+        self.assertEqual(len(pending), 2)
+
+        stem_rec = StemCacheRecord(
+            track_id=t1_id,
+            file_hash="hash1",
+            model_name="htdemucs",
+            cache_dir="/cache/hash1",
+            vocals_path="/cache/hash1/vocals.wav",
+            drums_path="/cache/hash1/drums.wav",
+            bass_path="/cache/hash1/bass.wav",
+            other_path="/cache/hash1/other.wav",
+            sample_rate=44100,
+            normalized_peak_db=-1.0,
+        )
+        stem_id = self.db.upsert_stems_cache(stem_rec)
+        self.assertGreater(stem_id, 0)
+
+        pending_after = self.db.list_tracks_without_stems("htdemucs")
+        self.assertEqual(len(pending_after), 1)
+        self.assertEqual(pending_after[0].file_hash, "hash2")
+
+        fetched_stem = self.db.get_stems_by_hash("hash1")
+        self.assertIsNotNone(fetched_stem)
+        assert fetched_stem is not None
+        self.assertEqual(fetched_stem.model_name, "htdemucs")
+        self.assertIsNone(fetched_stem.stem_gains)
+
+        gains = {"vocals": 1.2, "drums": 1.4, "bass": 0.7, "other": 1.0}
+        self.db.update_stem_gains("hash1", gains)
+        refetched = self.db.get_stems_by_hash("hash1")
+        assert refetched is not None
+        self.assertEqual(refetched.stem_gains, gains)
+
+
+if __name__ == "__main__":
+    unittest.main()

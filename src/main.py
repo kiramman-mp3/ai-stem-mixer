@@ -1,0 +1,222 @@
+"""Módulo 5: Interfaz de Línea de Comandos (CLI) y Exportación Maestra."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from src.analyzer import AudioAnalyzer
+from src.config import DEFAULT_DB_PATH, DEFAULT_DEMUCS_MODEL, DEFAULT_STEMS_CACHE_DIR
+from src.db import DatabaseManager
+from src.mixer import StemMixer
+from src.separator import StemSeparator, stems_exist_on_disk
+from src.sequencer import PlaylistSequencer
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construye el parser CLI con los subcomandos `scan`, `build-mix` y `status`."""
+    parser = argparse.ArgumentParser(
+        prog="ai-stem-mixer",
+        description="AI Stem-Mixer: DJ automático local por separación de stems y mezcla armónica.",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=DEFAULT_DB_PATH,
+        help=f"Ruta a la base de datos SQLite (por defecto: {DEFAULT_DB_PATH}).",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_STEMS_CACHE_DIR,
+        help=f"Directorio de caché para stems (por defecto: {DEFAULT_STEMS_CACHE_DIR}).",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    scan_cmd = subparsers.add_parser(
+        "scan",
+        help="Escanea una carpeta de música, extrae metadatos y separa stems.",
+    )
+    scan_cmd.add_argument("folder", type=Path, help="Carpeta local con archivos MP3/FLAC/WAV.")
+    scan_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Reprocesa pistas aunque ya existan en SQLite o caché.",
+    )
+    scan_cmd.add_argument(
+        "--skip-stems",
+        action="store_true",
+        help="Solo analiza metadatos musicales sin ejecutar Demucs.",
+    )
+    scan_cmd.add_argument(
+        "--model",
+        default=DEFAULT_DEMUCS_MODEL,
+        help=f"Modelo Demucs a utilizar (por defecto: {DEFAULT_DEMUCS_MODEL}).",
+    )
+    scan_cmd.add_argument(
+        "--device",
+        default=None,
+        choices=["cuda", "mps", "cpu"],
+        help="Dispositivo de cómputo para Demucs (por defecto: autodetección).",
+    )
+
+    mix_cmd = subparsers.add_parser(
+        "build-mix",
+        help="Ordena la playlist por Camelot/BPM y exporta el set maestro WAV/FLAC.",
+    )
+    mix_cmd.add_argument("output", type=Path, help="Ruta de salida (.wav o .flac).")
+    mix_cmd.add_argument(
+        "--start-track-id",
+        type=int,
+        default=None,
+        help="ID opcional de la pista inicial del set.",
+    )
+
+    subparsers.add_parser(
+        "status",
+        help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
+    )
+    subparsers.add_parser(
+        "gui",
+        help="Abre la interfaz gráfica de estudio DJ con portadas y monitor neuronal.",
+    )
+
+    return parser
+
+
+def handle_scan(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta el comando `scan <carpeta>`."""
+    analyzer = AudioAnalyzer(db)
+    print(f"[scan] Analizando carpeta: {args.folder}")
+    scan_summary = analyzer.scan_directory(
+        args.folder,
+        force=args.force,
+        on_progress=lambda p, state: print(f"  - {p.name}: {state}"),
+    )
+    print(
+        f"[scan] Análisis completado: total={scan_summary.total_files}, "
+        f"nuevas={scan_summary.analyzed}, cacheadas={scan_summary.skipped_cached}, "
+        f"errores={scan_summary.failed}"
+    )
+
+    if not args.skip_stems:
+        separator = StemSeparator(
+            db=db,
+            cache_dir=args.cache_dir,
+            model_name=args.model,
+            device=args.device,
+        )
+        print(f"[scan] Separando stems ({separator.model_name} en {separator.device})...")
+        sep_summary = separator.process_pending_tracks(
+            force=args.force,
+            on_progress=lambda t, state: print(f"  - {t.file_name}: {state}"),
+        )
+        print(
+            f"[scan] Stems completados: total={sep_summary.total_tracks}, "
+            f"separadas={sep_summary.separated}, cacheadas={sep_summary.skipped_cached}, "
+            f"errores={sep_summary.failed}"
+        )
+        if sep_summary.failed > 0:
+            return 1
+
+    return 1 if scan_summary.failed > 0 else 0
+
+
+def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta el comando `build-mix <output.wav>`."""
+    output_path: Path = args.output
+    if output_path.suffix.lower() not in {".wav", ".flac"}:
+        print(
+            f"Error: formato de salida no soportado '{output_path.suffix}'. Usa .wav o .flac.",
+            file=sys.stderr,
+        )
+        return 1
+
+    tracks = db.list_tracks()
+    if not tracks:
+        print("Error: no hay pistas indexadas. Ejecuta primero `scan <carpeta>`.", file=sys.stderr)
+        return 1
+
+    ready_tracks = [
+        t for t in tracks if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))
+    ]
+    if not ready_tracks:
+        print(
+            "Error: ninguna pista tiene stems separados en caché. Ejecuta `scan` sin --skip-stems.",
+            file=sys.stderr,
+        )
+        return 1
+
+    sequencer = PlaylistSequencer()
+    plan = sequencer.sequence(ready_tracks, start_track_id=args.start_track_id)
+
+    print(f"[build-mix] Secuencia calculada ({len(plan)} pistas):")
+    for step in plan:
+        t = step.track
+        print(f"  {step.position + 1}. {t.file_name} | {t.bpm:.1f} BPM | {t.camelot_code}")
+
+    mixer = StemMixer(db)
+    result = mixer.render_mix(
+        plan,
+        output_path,
+        on_progress=lambda msg: print(f"  -> {msg}"),
+    )
+    print(
+        f"[build-mix] Set exportado en {result.output_path} "
+        f"({result.duration_sec:.2f}s @ {result.sample_rate} Hz)"
+    )
+    return 0
+
+
+def handle_status(db: DatabaseManager) -> int:
+    """Ejecuta el comando `status`."""
+    tracks = db.list_tracks()
+    print(f"Base de datos: {db.db_path}")
+    print(f"Pistas indexadas: {len(tracks)}")
+    if not tracks:
+        return 0
+
+    cached_count = 0
+    print("-" * 78)
+    print(f"{'ID':<4} {'Archivo':<32} {'BPM':>7} {'Camelot':>8} {'Dur(s)':>8} {'Stems':>8}")
+    print("-" * 78)
+    for t in tracks:
+        has_stems = stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))
+        if has_stems:
+            cached_count += 1
+        stems_label = "OK" if has_stems else "PEND"
+        name = t.file_name[:30] + ".." if len(t.file_name) > 32 else t.file_name
+        print(
+            f"{t.id or 0:<4} {name:<32} {t.bpm:>7.2f} "
+            f"{t.camelot_code:>8} {t.duration_sec:>8.1f} {stems_label:>8}"
+        )
+    print("-" * 78)
+    print(f"Stems listos en caché: {cached_count}/{len(tracks)}")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Punto de entrada principal de la CLI."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    db = DatabaseManager(args.db)
+
+    if args.command == "scan":
+        return handle_scan(args, db)
+    if args.command == "build-mix":
+        return handle_build_mix(args, db)
+    if args.command == "status":
+        return handle_status(db)
+    if args.command == "gui":
+        from src.gui import launch_gui
+
+        launch_gui(db_path=args.db, cache_dir=args.cache_dir)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
