@@ -347,6 +347,12 @@ class TestMixer(unittest.TestCase):
             )
             self.assertTrue(out_wav.is_file())
             self.assertEqual(res.transitions[0].strategy, TransitionStrategy.FILTER_SWEEP)
+            quality = res.transitions[0].quality
+            assert quality is not None
+            self.assertIsNotNone(quality.beat_offset_ms)
+            self.assertIsNotNone(res.master_peak_dbfs)
+            assert res.master_peak_dbfs is not None
+            self.assertLessEqual(res.master_peak_dbfs, -0.9)  # techo del limitador: -1 dBFS
             self.assertGreater(res.duration_sec, 10.0)
             # stem_gains debe haberse cacheado en SQLite
             rec1 = db.get_stems_by_hash("h_1")

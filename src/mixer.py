@@ -19,6 +19,7 @@ from src.config import (
     DRUM_ROLL_CUT_BARS,
 )
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
+from src.quality import TransitionQuality, measure_transition, peak_dbfs
 from src.sequencer import SequencedStep, TransitionEdge, compute_energy_level
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ class TransitionDecision:
     transition_bars: int
     # Estrategia que sugiere DeepDJTransitionNet (solo informativa; no altera el audio).
     brain_suggestion: str | None = None
+    quality: TransitionQuality | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +72,17 @@ class MixRenderResult:
     tracks_count: int
     transitions: list[TransitionDecision]
     timeline: list[TimelineSegment] = field(default_factory=list)
+    master_peak_dbfs: float | None = None
+
+    @property
+    def quality_warnings(self) -> list[str]:
+        """Avisos de calidad de todas las transiciones, con el par que los produce."""
+        out: list[str] = []
+        for dec in self.transitions:
+            if dec.quality is None:
+                continue
+            out.extend(f"{dec.from_track} -> {dec.to_track}: {w}" for w in dec.quality.warnings)
+        return out
 
 
 def compute_beatmatch_rate(bpm_a: float, bpm_b: float) -> float:
@@ -1195,6 +1208,7 @@ class StemMixer:
         self,
         step_a: SequencedStep,
         stems_a: dict[str, np.ndarray],
+        body_a: np.ndarray,
         step_b: SequencedStep,
         stems_b: dict[str, np.ndarray],
         body_b: np.ndarray,
@@ -1338,6 +1352,19 @@ class StemMixer:
         )
         next_offset = min(b_len, b_entry + extra_b)
 
+        context = bar_samples * 4
+        overlap = min(win_a["drums"].shape[1], win_b["drums"].shape[1])
+        has_drum_overlap = strategy != TransitionStrategy.DRUM_ROLL_CUT and overlap > 0
+        quality = measure_transition(
+            transition_audio,
+            body_a[:, max(0, outro_start_idx - context):outro_start_idx],
+            body_b[:, next_offset:next_offset + context],
+            master_sr,
+            drums_a=win_a["drums"][:, :overlap] if has_drum_overlap else None,
+            drums_b=win_b["drums"][:, :overlap] if has_drum_overlap else None,
+            bpm=track_a.bpm,
+        )
+
         # Rampa suave de tempo (2 compases) de `stretch_rate` -> `1.0` tras la transición
         ramp_audio = np.zeros((2, 0), dtype=np.float32)
         if abs(stretch_rate - 1.0) >= 0.005 and next_offset + bar_samples * 2 < body_b.shape[1]:
@@ -1357,6 +1384,7 @@ class StemMixer:
             stretch_rate=stretch_rate,
             transition_bars=trans_bars,
             brain_suggestion=brain_suggestion,
+            quality=quality,
         )
         return outro_start_idx, transition_audio, ramp_audio, next_offset, decision
 
@@ -1389,6 +1417,7 @@ class StemMixer:
         cursor_samples = 0
         xfade_samples = max(1, int(0.015 * master_sr))
         pending_tail: np.ndarray | None = None
+        master_peak = -180.0
 
         with sf.SoundFile(
             str(out_path),
@@ -1406,12 +1435,13 @@ class StemMixer:
                 is_trans: bool = False,
                 source_start_sample: int = 0,
             ) -> None:
-                nonlocal cursor_samples, pending_tail
+                nonlocal cursor_samples, pending_tail, master_peak
                 seg_len = audio.shape[1]
                 if seg_len <= 0:
                     return
 
                 limited = soft_limit_master(audio, master_sr, ceiling_db=-1.0)
+                master_peak = max(master_peak, peak_dbfs(limited))
                 if pending_tail is not None:
                     xf = min(xfade_samples, pending_tail.shape[1], limited.shape[1] // 4)
                     if xf > 1:
@@ -1468,6 +1498,7 @@ class StemMixer:
                     ) = self._compute_pair_transition(
                         step_a,
                         stems_curr,
+                        body_curr,
                         step_b,
                         stems_next,
                         body_next,
@@ -1530,6 +1561,7 @@ class StemMixer:
             tracks_count=len(steps),
             transitions=decisions,
             timeline=timeline,
+            master_peak_dbfs=round(master_peak, 2),
         )
 
     def render_transition_preview(
@@ -1557,6 +1589,7 @@ class StemMixer:
         ) = self._compute_pair_transition(
             step_a,
             stems_a,
+            body_a,
             step_b,
             stems_b,
             body_b,
@@ -1622,4 +1655,5 @@ class StemMixer:
             tracks_count=2,
             transitions=[decision],
             timeline=timeline,
+            master_peak_dbfs=round(peak_dbfs(mastered), 2),
         )
