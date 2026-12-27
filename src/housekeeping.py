@@ -1,0 +1,99 @@
+"""Limpieza de archivos regenerables: previsualizaciones y stems huérfanos.
+
+Las previsualizaciones de la GUI se escriben en una carpeta temporal del
+sistema (`PREVIEW_DIR`) y se borran al cerrar la ventana. Versiones anteriores
+las dejaban en `data/` (más de 500 MB por set); `find_cleanup_targets` también
+las encuentra, junto con las carpetas de stems cuyo hash ya no está en la base.
+"""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from src.db import DatabaseManager
+
+PREVIEW_DIR: Path = Path(tempfile.gettempdir()) / "ai-stem-mixer"
+LEGACY_PREVIEW_FILES: tuple[str, ...] = (
+    "live_preview.wav",
+    "live_seek.wav",
+    "transition_preview.wav",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CleanupTarget:
+    """Archivo o carpeta que se puede borrar sin perder datos."""
+
+    path: Path
+    reason: str
+    size_bytes: int
+
+
+def preview_path(name: str) -> Path:
+    """Ruta de una previsualización en la carpeta temporal (la crea si hace falta)."""
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    return PREVIEW_DIR / name
+
+
+def _size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def find_cleanup_targets(
+    db: DatabaseManager,
+    data_dir: Path,
+    stems_cache_dir: Path,
+    preview_dir: Path = PREVIEW_DIR,
+) -> list[CleanupTarget]:
+    """Lista previsualizaciones y stems huérfanos. No borra nada."""
+    targets: list[CleanupTarget] = []
+    for name in LEGACY_PREVIEW_FILES:
+        path = data_dir / name
+        if path.is_file():
+            targets.append(CleanupTarget(path, "previsualización antigua", _size(path)))
+
+    if preview_dir.is_dir():
+        for path in sorted(preview_dir.iterdir()):
+            targets.append(CleanupTarget(path, "previsualización temporal", _size(path)))
+
+    if stems_cache_dir.is_dir():
+        known = {t.file_hash for t in db.list_tracks()}
+        for path in sorted(stems_cache_dir.iterdir()):
+            if path.is_dir() and path.name not in known:
+                targets.append(
+                    CleanupTarget(path, "stems de una pista que ya no está en la base", _size(path))
+                )
+    return targets
+
+
+def remove_targets(targets: list[CleanupTarget]) -> int:
+    """Borra los objetivos y devuelve los bytes liberados."""
+    freed = 0
+    for target in targets:
+        if target.path.is_dir():
+            shutil.rmtree(target.path, ignore_errors=True)
+        else:
+            target.path.unlink(missing_ok=True)
+        if not target.path.exists():
+            freed += target.size_bytes
+    return freed
+
+
+def clear_preview_dir(preview_dir: Path = PREVIEW_DIR) -> None:
+    """Vacía la carpeta temporal de previsualizaciones (se llama al cerrar la GUI)."""
+    if not preview_dir.is_dir():
+        return
+    for path in preview_dir.iterdir():
+        try:
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError:
+            # Windows puede tener aún abierto el WAV que se estaba reproduciendo.
+            continue
