@@ -322,9 +322,9 @@ class StudioLayoutMixin:
         device_menu = ttk.Combobox(
             nn_header,
             textvariable=self.device_var,
-            values=("auto", "cuda", "mps", "cpu"),
+            values=("auto", "cuda", "mps", "cpu", "openvino-gpu", "openvino-cpu"),
             state="readonly",
-            width=6,
+            width=12,
         )
         device_menu.pack(side=tk.RIGHT)
         device_menu.bind("<<ComboboxSelected>>", lambda _e: self._refresh_library_and_nn())
