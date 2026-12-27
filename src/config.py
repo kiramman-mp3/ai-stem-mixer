@@ -21,8 +21,9 @@ BEATMATCH_TOLERANCE: float = 0.06
 # La guía pide 16 compases con el intercambio de bajo en el golpe del compás 17.
 ALLOWED_TRANSITION_BARS: tuple[int, ...] = (4, 8, 16, 32)
 DEFAULT_TRANSITION_BARS: int = 16
-# drum_roll_cut es un corte seco: siempre dura 2 compases.
-DRUM_ROLL_CUT_BARS: int = 2
+# drum_roll_cut corta melodía y bajo de A y deja un loop de batería de 4 compases
+# (el último con redoble) antes de lanzar B de golpe.
+DRUM_ROLL_CUT_BARS: int = 4
 DEFAULT_INTRO_BARS: int = 16
 MAX_INTRO_BARS: int = 32
 DEFAULT_OUTRO_BARS: int = 16
