@@ -65,6 +65,14 @@ class TestQuality(unittest.TestCase):
         self.assertTrue(any("pico" in w for w in q.warnings))
         self.assertTrue(any("limitador" in w for w in q.warnings))
 
+    def test_score_orders_clean_above_clashing(self) -> None:
+        body = _tone(2.0, 60.0, 0.15)
+        clean = measure_transition(body, body, body, SR)
+        clash = measure_transition(body * 2.0, body, body, SR)
+        self.assertGreater(clean.score, 0.9)
+        self.assertLess(clash.score, 0.3)
+        self.assertEqual(clean.as_dict()["score"], clean.score)
+
 
 if __name__ == "__main__":
     unittest.main()
