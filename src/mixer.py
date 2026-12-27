@@ -11,7 +11,13 @@ from typing import Any, Callable
 
 import numpy as np
 
-from src.config import BEATMATCH_TOLERANCE, BEATS_PER_BAR
+from src.config import (
+    ALLOWED_TRANSITION_BARS,
+    BEATMATCH_TOLERANCE,
+    BEATS_PER_BAR,
+    DEFAULT_TRANSITION_BARS,
+    DRUM_ROLL_CUT_BARS,
+)
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.sequencer import SequencedStep, TransitionEdge, compute_energy_level
 
@@ -139,6 +145,24 @@ def choose_transition_strategy(
 
     # Si el tempo no se puede cuadrar, un solape largo sonaría desfasado: corte seco.
     return TransitionStrategy.DRUM_ROLL_CUT
+
+
+def fit_transition_bars(
+    requested_bars: int,
+    bar_samples: int,
+    available_a: int,
+    available_b: int,
+) -> int:
+    """Reduce la transición a la mitad hasta que quepa en la mitad de cada pista.
+
+    Evita que una pista corta se quede sin cuerpo o que la ventana se trunque a
+    mitad de compás. Con pistas de duración normal se respeta lo pedido.
+    """
+    bars = max(1, int(requested_bars))
+    limit = max(0, min(available_a, available_b) // 2)
+    while bars > 1 and bars * bar_samples > limit:
+        bars //= 2
+    return bars
 
 
 def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
@@ -754,11 +778,16 @@ def render_transition_window(
     swap_point_ratio: float | None = None,
     ducking_depth: float = 0.55,
     filter_intensity: float = 1.0,
+    transition_bars: int = DEFAULT_TRANSITION_BARS,
 ) -> np.ndarray:
-    """Renderiza el bloque de cruce DJ profesional entre los stems de A y B."""
+    """Renderiza el bloque de cruce DJ profesional entre los stems de A y B.
+
+    `transition_bars` fija la duración de las estrategias largas; drum_roll_cut
+    siempre dura `DRUM_ROLL_CUT_BARS`.
+    """
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
         # Echo Out rápido (2 compases) -> Golpe 1 de B con cola reverb limpia
-        bars = 2
+        bars = DRUM_ROLL_CUT_BARS
         win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
         b_len = min(win_len, stems_b["drums"].shape[1])
 
@@ -792,7 +821,7 @@ def render_transition_window(
         )
         return np.concatenate([build_part, drop_b], axis=1)
 
-    bars = 4
+    bars = max(1, int(transition_bars))
     window_len = max(16, bar_samples * bars)
     len_a = min(window_len, stems_a["drums"].shape[1])
     len_b = min(window_len, stems_b["drums"].shape[1])
@@ -910,11 +939,20 @@ def render_transition_window(
 
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
-    # Estrategia 1: Blend / EQ Mix (sin dos bajos simultáneos)
-    ratio = float(np.clip(swap_point_ratio, 0.42, 0.78)) if swap_point_ratio is not None else 0.65
-    swap_point = max(1, int(mix_len * ratio))
-    bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=2048)
+    # Estrategia 1: Bass Swap + Beatmatch. B entra con HPF progresivo durante toda la
+    # ventana y el bajo se intercambia en un golpe de compás: por defecto el último,
+    # es decir, el compás N+1 (el 17 con 16 compases), como pide la guía.
+    ramp = 2048
+    if swap_point_ratio is None:
+        swap_point = max(1, mix_len - ramp // 2)
+    else:
+        ratio = float(np.clip(swap_point_ratio, 0.42, 0.78))
+        swap_bar = max(1, int(round(bars * ratio)))
+        swap_point = max(1, min(mix_len - ramp // 2, swap_bar * bar_samples))
+    bass_mask_a = _smooth_step_mask(mix_len, swap_point, ramp_samples=ramp)
     bass_mask_b = 1.0 - bass_mask_a
+    # La voz de B entra en el último cuarto, para no chocar con la de A ni saltar al cuerpo.
+    vox_b_start = min(swap_point, int(mix_len * 0.75))
 
     drums_a_filt = apply_progressive_lowpass(
         stems_a["drums"][:, :mix_len],
@@ -947,7 +985,7 @@ def render_transition_window(
 
     vox_a_fade = _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
     vox_b_env = np.zeros(mix_len, dtype=np.float32)
-    vox_b_env[swap_point:] = _linear_fade(mix_len - swap_point, 0.0, 1.0)
+    vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
 
     mix_a = (
         drums_a_filt * fade_out_eq
@@ -967,9 +1005,20 @@ def render_transition_window(
 class StemMixer:
     """Motor de renderizado que ensambla la playlist usando stems cacheados."""
 
-    def __init__(self, db: DatabaseManager, brain: Any | None = None) -> None:
+    def __init__(
+        self,
+        db: DatabaseManager,
+        brain: Any | None = None,
+        transition_bars: int = DEFAULT_TRANSITION_BARS,
+    ) -> None:
+        if transition_bars not in ALLOWED_TRANSITION_BARS:
+            raise ValueError(
+                f"transition_bars debe ser uno de {ALLOWED_TRANSITION_BARS}, "
+                f"no {transition_bars}."
+            )
         self.db = db
         self.brain = brain
+        self.transition_bars = transition_bars
 
     @staticmethod
     def _load_stems_from_cache(record: StemCacheRecord) -> tuple[dict[str, np.ndarray], int]:
@@ -1162,7 +1211,10 @@ class StemMixer:
         a_len = stems_a["drums"].shape[1]
         b_len = stems_b["drums"].shape[1]
 
-        est_trans = bar_samples * 8
+        long_bars = fit_transition_bars(
+            self.transition_bars, bar_samples, a_len - prev_offset, b_len
+        )
+        est_trans = bar_samples * long_bars
         cue_out_a = find_highlight_cue_out(stems_a, master_sr, track_a, prev_offset, est_trans)
         cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
 
@@ -1217,7 +1269,9 @@ class StemMixer:
         if strategy == TransitionStrategy.DRUM_ROLL_CUT or not can_beatmatch:
             stretch_rate = 1.0
 
-        trans_bars = 2 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 4
+        trans_bars = (
+            DRUM_ROLL_CUT_BARS if strategy == TransitionStrategy.DRUM_ROLL_CUT else long_bars
+        )
         trans_samples = bar_samples * trans_bars
         outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
 
@@ -1274,6 +1328,7 @@ class StemMixer:
             swap_point_ratio=swap_ratio,
             ducking_depth=duck_depth,
             filter_intensity=filt_intensity,
+            transition_bars=trans_bars,
         )
 
         extra_b = (

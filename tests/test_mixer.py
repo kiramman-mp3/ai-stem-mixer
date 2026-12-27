@@ -28,6 +28,7 @@ from src.mixer import (
     find_highlight_cue_in,
     find_highlight_cue_out,
     fit_stem_gains,
+    fit_transition_bars,
     phase_lock_b_entry,
     render_transition_window,
     soft_limit_master,
@@ -374,6 +375,48 @@ class TestMixer(unittest.TestCase):
             audio_plain, _ = sf.read(str(plain.output_path))
             audio_advised, _ = sf.read(str(advised.output_path))
             np.testing.assert_array_equal(audio_plain, audio_advised)
+
+    def test_transition_bars_are_configurable(self) -> None:
+        sr = 8000
+        bar = int(sr * 2.0)  # 120 BPM
+        n = bar * 40
+        stems = {
+            k: np.ones((2, n), dtype=np.float32) * 0.1
+            for k in ("vocals", "drums", "bass", "other")
+        }
+        for bars in (4, 16):
+            out = render_transition_window(
+                stems, stems, sr, TransitionStrategy.BASS_SWAP, bar, transition_bars=bars
+            )
+            self.assertEqual(out.shape[1], bar * bars)
+        cut = render_transition_window(
+            stems, stems, sr, TransitionStrategy.DRUM_ROLL_CUT, bar, transition_bars=16
+        )
+        self.assertEqual(cut.shape[1], bar * 2 * 2)  # 2 compases de eco + 2 de entrada de B
+
+        with self.assertRaises(ValueError):
+            StemMixer(None, transition_bars=5)  # type: ignore[arg-type]
+
+    def test_bass_swap_happens_on_last_downbeat_by_default(self) -> None:
+        sr = 8000
+        bar = sr * 2
+        bars = 16
+        n = bar * bars
+        silent = {k: np.zeros((2, n), dtype=np.float32) for k in ("vocals", "drums", "other")}
+        stems_a = {**silent, "bass": np.ones((2, n), dtype=np.float32)}
+        stems_b = {**silent, "bass": np.ones((2, n), dtype=np.float32) * -1.0}
+        out = render_transition_window(
+            stems_a, stems_b, sr, TransitionStrategy.BASS_SWAP, bar, transition_bars=bars
+        )
+        # Durante los 16 compases suena solo el bajo de A; el de B entra en el compás 17.
+        np.testing.assert_allclose(out[:, : n - 2048], 1.0)
+        self.assertLess(float(out[0, -1]), 0.0)
+
+    def test_fit_transition_bars_shrinks_for_short_tracks(self) -> None:
+        bar = 100
+        self.assertEqual(fit_transition_bars(16, bar, 10_000, 10_000), 16)
+        self.assertEqual(fit_transition_bars(16, bar, 1_000, 10_000), 4)
+        self.assertEqual(fit_transition_bars(32, bar, 10_000, 1_700), 8)
 
 
 if __name__ == "__main__":

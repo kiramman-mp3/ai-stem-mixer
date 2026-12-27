@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Sequence
 
 from src.analyzer import AudioAnalyzer
-from src.config import DEFAULT_DB_PATH, DEFAULT_DEMUCS_MODEL, DEFAULT_STEMS_CACHE_DIR
+from src.config import (
+    ALLOWED_TRANSITION_BARS,
+    DEFAULT_DB_PATH,
+    DEFAULT_DEMUCS_MODEL,
+    DEFAULT_STEMS_CACHE_DIR,
+    DEFAULT_TRANSITION_BARS,
+)
 from src.db import DatabaseManager
 from src.mixer import StemMixer
 from src.separator import StemSeparator, stems_exist_on_disk
@@ -73,6 +79,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="ID opcional de la pista inicial del set.",
+    )
+    mix_cmd.add_argument(
+        "--transition-bars",
+        type=int,
+        choices=ALLOWED_TRANSITION_BARS,
+        default=DEFAULT_TRANSITION_BARS,
+        help=(
+            "Compases de las transiciones largas (por defecto "
+            f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura 2."
+        ),
     )
 
     subparsers.add_parser(
@@ -158,7 +174,7 @@ def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
         t = step.track
         print(f"  {step.position + 1}. {t.file_name} | {t.bpm:.1f} BPM | {t.camelot_code}")
 
-    mixer = StemMixer(db)
+    mixer = StemMixer(db, transition_bars=args.transition_bars)
     result = mixer.render_mix(
         plan,
         output_path,

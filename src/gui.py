@@ -15,11 +15,13 @@ from PIL import ImageTk
 from src.analyzer import AudioAnalyzer
 from src.artwork import load_cover_image
 from src.config import (
+    ALLOWED_TRANSITION_BARS,
     AVAILABLE_DEMUCS_MODELS,
     DATA_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
+    DEFAULT_TRANSITION_BARS,
 )
 from src.db import DatabaseManager, TrackMetadata
 from src.dj_brain import DJBrainService, verify_neural_networks
@@ -200,6 +202,7 @@ class StemMixerGUI:
         self.model_var = tk.StringVar(value=DEFAULT_DEMUCS_MODEL)
         self.device_var = tk.StringVar(value="auto")
         self.strategy_var = tk.StringVar(value="auto")
+        self.bars_var = tk.StringVar(value=str(DEFAULT_TRANSITION_BARS))
         self.volume_var = tk.DoubleVar(value=85.0)
         self.nn_status_var = tk.StringVar(value="Inactivo")
         self.nn_device_var = tk.StringVar(value="")
@@ -466,6 +469,16 @@ class StemMixerGUI:
         self._make_btn(pl_ctrl, "Aplicar", self._apply_strategy_override, BG_ELEVATED).pack(
             side=tk.LEFT, padx=(0, 6)
         )
+        tk.Label(pl_ctrl, text="Compases:", bg=BG_CARD, fg=FG_MUTED, font=("Segoe UI", 8)).pack(
+            side=tk.LEFT
+        )
+        ttk.Combobox(
+            pl_ctrl,
+            textvariable=self.bars_var,
+            values=tuple(str(b) for b in ALLOWED_TRANSITION_BARS),
+            state="readonly",
+            width=3,
+        ).pack(side=tk.LEFT, padx=4)
         self._make_btn(
             pl_ctrl, "Probar Cruce (~2s)", self._on_preview_transition, "#0284c7"
         ).pack(side=tk.RIGHT)
@@ -756,11 +769,12 @@ class StemMixerGUI:
         self.nn_status_var.set("Generando vista previa rápida del cruce...")
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         out_wav = DATA_DIR / "transition_preview.wav"
+        bars = int(self.bars_var.get())
 
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db, brain=self._brain)
+                mixer = StemMixer(local_db, brain=self._brain, transition_bars=bars)
                 res = mixer.render_transition_preview(
                     step_a, step_b, out_wav, strategy_override=override
                 )
@@ -843,11 +857,12 @@ class StemMixerGUI:
         self.nn_status_var.set("Renderizando mezcla por streaming...")
         plan_copy = list(self._plan)
         overrides_copy = dict(self._strategy_overrides)
+        bars = int(self.bars_var.get())
 
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db, brain=self._brain)
+                mixer = StemMixer(local_db, brain=self._brain, transition_bars=bars)
                 result = mixer.render_mix(
                     plan_copy,
                     out_path,

@@ -16,6 +16,13 @@ MAX_BPM: float = 165.0
 BEATS_PER_BAR: int = 4
 # Diferencia máxima de tempo que se corrige con time-stretch (6%, como pide la guía).
 BEATMATCH_TOLERANCE: float = 0.06
+
+# Longitud de las transiciones largas (bass_swap, stem_swap, acapella_out, filter_sweep).
+# La guía pide 16 compases con el intercambio de bajo en el golpe del compás 17.
+ALLOWED_TRANSITION_BARS: tuple[int, ...] = (4, 8, 16, 32)
+DEFAULT_TRANSITION_BARS: int = 16
+# drum_roll_cut es un corte seco: siempre dura 2 compases.
+DRUM_ROLL_CUT_BARS: int = 2
 DEFAULT_INTRO_BARS: int = 16
 MAX_INTRO_BARS: int = 32
 DEFAULT_OUTRO_BARS: int = 16
