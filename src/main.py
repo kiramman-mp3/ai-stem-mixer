@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from pathlib import Path
 from typing import Sequence
 
-from src.analyzer import AudioAnalyzer
+from src.analyzer import AudioAnalyzer, normalize_bpm, refine_bpm_from_beats
 from src.config import (
     ALLOWED_TRANSITION_BARS,
     DEFAULT_DB_PATH,
@@ -98,6 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Guarda en este JSON las métricas de calidad de cada transición.",
     )
 
+    subparsers.add_parser(
+        "refine-bpm",
+        help=(
+            "Recalcula el BPM exacto de las pistas ya analizadas a partir de su rejilla "
+            "de beats guardada (sin volver a analizar el audio)."
+        ),
+    )
     subparsers.add_parser(
         "status",
         help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
@@ -245,6 +253,25 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def handle_refine_bpm(db: DatabaseManager) -> int:
+    """Ejecuta `refine-bpm`: corrige el BPM cuantizado de análisis anteriores."""
+    tracks = db.list_tracks()
+    changed = 0
+    for track in tracks:
+        refined = refine_bpm_from_beats(track.beat_grid)
+        if refined is None:
+            print(f"  = {track.file_name}: rejilla insuficiente, se mantiene {track.bpm:.2f}")
+            continue
+        new_bpm = normalize_bpm(refined)
+        if abs(new_bpm - track.bpm) < 0.01:
+            continue
+        db.upsert_track(dataclasses.replace(track, bpm=new_bpm))
+        changed += 1
+        print(f"  ~ {track.file_name}: {track.bpm:.2f} -> {new_bpm:.2f} BPM")
+    print(f"[refine-bpm] {changed} de {len(tracks)} pistas actualizadas.")
+    return 0
+
+
 def handle_status(db: DatabaseManager) -> int:
     """Ejecuta el comando `status`."""
     tracks = db.list_tracks()
@@ -282,6 +309,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_scan(args, db)
     if args.command == "build-mix":
         return handle_build_mix(args, db)
+    if args.command == "refine-bpm":
+        return handle_refine_bpm(db)
     if args.command == "status":
         return handle_status(db)
     if args.command == "gui":
