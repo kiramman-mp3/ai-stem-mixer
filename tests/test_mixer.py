@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import soundfile as sf
 
-from src.db import TrackMetadata
+from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.mixer import (
     StemMixer,
     TransitionStrategy,
@@ -29,7 +33,7 @@ from src.mixer import (
     soft_limit_master,
     synthesize_noise_sweep,
 )
-from src.sequencer import TransitionEdge
+from src.sequencer import SequencedStep, TransitionEdge
 
 
 def _track(
@@ -60,6 +64,84 @@ def _track(
         vocal_ratio_intro=v_in,
         vocal_ratio_outro=v_out,
     )
+
+
+def _build_library(
+    root: Path,
+    sr: int = 8000,
+    bpms: tuple[float, ...] = (120.0, 123.0),
+    seconds: int = 20,
+) -> tuple[DatabaseManager, list[SequencedStep]]:
+    """Crea pistas sintéticas con stems en caché y devuelve la base y el plan."""
+    db = DatabaseManager(root / "e2e.db")
+    steps: list[SequencedStep] = []
+    rng = np.random.default_rng(7)
+    for idx, bpm in enumerate(bpms, start=1):
+        orig_path = root / f"track_{idx}.wav"
+        stem_dir = root / f"stems_{idx}"
+        stem_dir.mkdir()
+        n = sr * seconds
+        parts = {
+            k: (rng.normal(0, 0.05, size=(n, 2))).astype(np.float32)
+            for k in ("vocals", "drums", "bass", "other")
+        }
+        orig = sum(parts.values())
+        sf.write(str(orig_path), orig, sr, subtype="PCM_24")
+        for k, arr in parts.items():
+            sf.write(str(stem_dir / f"{k}.wav"), arr, sr, subtype="PCM_24")
+
+        beat = 60.0 / bpm
+        meta = TrackMetadata(
+            file_hash=f"h_{idx}",
+            file_path=str(orig_path),
+            file_name=orig_path.name,
+            file_size_bytes=orig_path.stat().st_size,
+            duration_sec=float(seconds),
+            sample_rate=sr,
+            bpm=bpm,
+            beat_grid=[i * beat for i in range(int(seconds / beat))],
+            downbeat_grid=[i * beat * 4 for i in range(int(seconds / (beat * 4)))],
+            rms_energy=0.15,
+            key_musical="A minor",
+            camelot_code="8A",
+            intro_start_sec=0.0,
+            intro_end_sec=seconds * 0.2,
+            outro_start_sec=seconds * 0.7,
+            outro_end_sec=float(seconds),
+            vocal_ratio_intro=0.1,
+            vocal_ratio_outro=0.2,
+        )
+        tid = db.upsert_track(meta)
+        db.upsert_stems_cache(
+            StemCacheRecord(
+                track_id=tid,
+                file_hash=meta.file_hash,
+                model_name="htdemucs",
+                cache_dir=str(stem_dir),
+                vocals_path=str(stem_dir / "vocals.wav"),
+                drums_path=str(stem_dir / "drums.wav"),
+                bass_path=str(stem_dir / "bass.wav"),
+                other_path=str(stem_dir / "other.wav"),
+                sample_rate=sr,
+                normalized_peak_db=-1.0,
+            )
+        )
+        saved = db.get_track_by_hash(meta.file_hash)
+        assert saved is not None
+        steps.append(SequencedStep(position=idx - 1, track=saved))
+    return db, steps
+
+
+class _StubBrain:
+    """Red falsa que siempre sugiere lo mismo, para comprobar que no altera el audio."""
+
+    def __init__(self, suggestion: str) -> None:
+        self.suggestion = suggestion
+        self.calls = 0
+
+    def predict(self, *_args: object) -> SimpleNamespace:
+        self.calls += 1
+        return SimpleNamespace(strategy_name=self.suggestion)
 
 
 class TestMixer(unittest.TestCase):
@@ -221,14 +303,6 @@ class TestMixer(unittest.TestCase):
             self.assertAlmostEqual(fitted[k], expected, places=2)
 
     def test_apply_tempo_ramp_and_end_to_end_streaming_render(self) -> None:
-        import tempfile
-        from pathlib import Path
-
-        import soundfile as sf
-
-        from src.db import DatabaseManager, StemCacheRecord
-        from src.sequencer import SequencedStep
-
         sr = 8000
         sig = np.sin(np.linspace(0, 400, sr * 2, dtype=np.float32))[None, :].repeat(2, 0) * 0.2
         ramped = apply_tempo_ramp(sig, sr, start_rate=1.04, end_rate=1.0)
@@ -237,62 +311,7 @@ class TestMixer(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            db = DatabaseManager(root / "e2e.db")
-            steps: list[SequencedStep] = []
-            rng = np.random.default_rng(7)
-            for idx, (bpm, cam) in enumerate(((120.0, "8A"), (123.0, "8A")), start=1):
-                orig_path = root / f"track_{idx}.wav"
-                stem_dir = root / f"stems_{idx}"
-                stem_dir.mkdir()
-                n = sr * 20
-                parts = {
-                    k: (rng.normal(0, 0.05, size=(n, 2))).astype(np.float32)
-                    for k in ("vocals", "drums", "bass", "other")
-                }
-                orig = sum(parts.values())
-                sf.write(str(orig_path), orig, sr, subtype="PCM_24")
-                for k, arr in parts.items():
-                    sf.write(str(stem_dir / f"{k}.wav"), arr, sr, subtype="PCM_24")
-
-                meta = TrackMetadata(
-                    file_hash=f"h_{idx}",
-                    file_path=str(orig_path),
-                    file_name=orig_path.name,
-                    file_size_bytes=orig_path.stat().st_size,
-                    duration_sec=20.0,
-                    sample_rate=sr,
-                    bpm=bpm,
-                    beat_grid=[i * 0.5 for i in range(40)],
-                    downbeat_grid=[i * 2.0 for i in range(10)],
-                    rms_energy=0.15,
-                    key_musical="A minor",
-                    camelot_code=cam,
-                    intro_start_sec=0.0,
-                    intro_end_sec=4.0,
-                    outro_start_sec=14.0,
-                    outro_end_sec=20.0,
-                    vocal_ratio_intro=0.1,
-                    vocal_ratio_outro=0.2,
-                )
-                tid = db.upsert_track(meta)
-                db.upsert_stems_cache(
-                    StemCacheRecord(
-                        track_id=tid,
-                        file_hash=meta.file_hash,
-                        model_name="htdemucs",
-                        cache_dir=str(stem_dir),
-                        vocals_path=str(stem_dir / "vocals.wav"),
-                        drums_path=str(stem_dir / "drums.wav"),
-                        bass_path=str(stem_dir / "bass.wav"),
-                        other_path=str(stem_dir / "other.wav"),
-                        sample_rate=sr,
-                        normalized_peak_db=-1.0,
-                    )
-                )
-                saved = db.get_track_by_hash(meta.file_hash)
-                assert saved is not None
-                steps.append(SequencedStep(position=idx - 1, track=saved))
-
+            db, steps = _build_library(root, sr=sr)
             mixer = StemMixer(db)
             out_wav = root / "master.wav"
             res = mixer.render_mix(
@@ -314,6 +333,22 @@ class TestMixer(unittest.TestCase):
             )
             self.assertTrue(prev_wav.is_file())
             self.assertEqual(prev_res.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
+
+    def test_brain_suggestion_never_changes_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root)
+            plain = StemMixer(db).render_mix(steps, root / "plain.wav")
+            brain = _StubBrain("drum_roll_cut")
+            advised = StemMixer(db, brain=brain).render_mix(steps, root / "advised.wav")
+
+            self.assertEqual(brain.calls, 1)
+            self.assertEqual(plain.transitions[0].strategy, advised.transitions[0].strategy)
+            self.assertIsNone(plain.transitions[0].brain_suggestion)
+            self.assertEqual(advised.transitions[0].brain_suggestion, "drum_roll_cut")
+            audio_plain, _ = sf.read(str(plain.output_path))
+            audio_advised, _ = sf.read(str(advised.output_path))
+            np.testing.assert_array_equal(audio_plain, audio_advised)
 
 
 if __name__ == "__main__":
