@@ -18,6 +18,7 @@ from src.config import (
     DEFAULT_TRANSITION_BARS,
 )
 from src.db import DatabaseManager
+from src.housekeeping import find_cleanup_targets, remove_targets
 from src.mixer import MixRenderResult, StemMixer
 from src.separator import StemSeparator, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer
@@ -97,6 +98,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Guarda en este JSON las métricas de calidad de cada transición.",
+    )
+
+    clean_cmd = subparsers.add_parser(
+        "clean",
+        help="Borra previsualizaciones y stems huérfanos (todo se puede regenerar).",
+    )
+    clean_cmd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Solo lista lo que se borraría.",
     )
 
     subparsers.add_parser(
@@ -253,6 +264,23 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def handle_clean(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `clean`: libera espacio borrando archivos regenerables."""
+    targets = find_cleanup_targets(db, Path(args.db).resolve().parent, Path(args.cache_dir))
+    if not targets:
+        print("[clean] No hay nada que limpiar.")
+        return 0
+    total = sum(t.size_bytes for t in targets)
+    for t in targets:
+        print(f"  - {t.path} ({t.size_bytes / 1e6:.1f} MB): {t.reason}")
+    if args.dry_run:
+        print(f"[clean] Se liberarían {total / 1e6:.1f} MB (--dry-run: no se borró nada).")
+        return 0
+    freed = remove_targets(targets)
+    print(f"[clean] Liberados {freed / 1e6:.1f} MB.")
+    return 0
+
+
 def handle_refine_bpm(db: DatabaseManager) -> int:
     """Ejecuta `refine-bpm`: corrige el BPM cuantizado de análisis anteriores."""
     tracks = db.list_tracks()
@@ -309,6 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_scan(args, db)
     if args.command == "build-mix":
         return handle_build_mix(args, db)
+    if args.command == "clean":
+        return handle_clean(args, db)
     if args.command == "refine-bpm":
         return handle_refine_bpm(db)
     if args.command == "status":

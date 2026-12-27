@@ -14,7 +14,6 @@ from PIL import ImageTk
 from src.analyzer import AudioAnalyzer
 from src.artwork import load_cover_image
 from src.config import (
-    DATA_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
@@ -32,6 +31,7 @@ from src.gui_helpers import (
 )
 from src.gui_layout import StudioLayoutMixin
 from src.gui_theme import ACCENT_A, ACCENT_B, BG_DARK
+from src.housekeeping import clear_preview_dir, preview_path
 from src.mixer import MixRenderResult, StemMixer, TransitionStrategy
 from src.nn_monitor import NeuralNetworkMonitorWindow
 from src.player import RealtimeAudioPlayer, compute_waveform_peaks
@@ -261,8 +261,7 @@ class StemMixerGUI(StudioLayoutMixin):
         self._busy = True
         self.nn_progress.start(12)
         self.nn_status_var.set("Generando vista previa rápida del cruce...")
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        out_wav = DATA_DIR / "transition_preview.wav"
+        out_wav = preview_path("transition_preview.wav")
         bars = int(self.bars_var.get())
 
         def worker() -> None:
@@ -372,8 +371,7 @@ class StemMixerGUI(StudioLayoutMixin):
 
     def _on_mix_and_play(self) -> None:
         self._on_stop_playback()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        preview_wav = DATA_DIR / "live_preview.wav"
+        preview_wav = preview_path("live_preview.wav")
         self._render_and_start(preview_wav, play_after=True)
 
     def _on_export_mix(self) -> None:
@@ -641,6 +639,7 @@ class StemMixerGUI(StudioLayoutMixin):
     def _on_close(self) -> None:
         self._player.close()
         self.root.destroy()
+        clear_preview_dir()
 
     def run(self) -> None:
         """Inicia el bucle principal de la interfaz gráfica."""
