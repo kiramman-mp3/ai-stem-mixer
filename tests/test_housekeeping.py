@@ -7,9 +7,15 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from src.db import DatabaseManager, TrackMetadata
-from src.housekeeping import clear_preview_dir, find_cleanup_targets, remove_targets
+from src.housekeeping import (
+    CleanupTarget,
+    clear_preview_dir,
+    find_cleanup_targets,
+    remove_targets,
+)
 from src.main import main
 
 
@@ -60,8 +66,9 @@ class TestHousekeeping(unittest.TestCase):
             names = sorted(t.path.name for t in targets)
             self.assertEqual(names, ["live_preview.wav", "orphan", "transition_preview.wav"])
 
-            freed = remove_targets(targets)
+            freed, skipped = remove_targets(targets)
             self.assertEqual(freed, 55)
+            self.assertEqual(skipped, [])
             self.assertTrue((stems / "known" / "bass.wav").is_file())
             self.assertTrue((data / "library.db").is_file())
             self.assertFalse((stems / "orphan").exists())
@@ -77,7 +84,11 @@ class TestHousekeeping(unittest.TestCase):
 
     def test_clean_command_dry_run_keeps_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db, data, stems, _ = self._layout(Path(tmp))
+            db, data, stems, previews = self._layout(Path(tmp))
+            # Nunca tocar la carpeta temporal real del usuario
+            isolate = patch("src.housekeeping.PREVIEW_DIR", previews)
+            isolate.start()
+            self.addCleanup(isolate.stop)
             args = ["--db", str(data / "library.db"), "--cache-dir", str(stems), "clean"]
             out = io.StringIO()
             with redirect_stdout(out):
@@ -89,6 +100,16 @@ class TestHousekeeping(unittest.TestCase):
                 self.assertEqual(main(args), 0)
             self.assertFalse((stems / "orphan").exists())
             self.assertFalse((data / "live_preview.wav").exists())
+            self.assertEqual(list(previews.iterdir()), [])
+
+    def test_file_in_use_is_skipped_not_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "busy.wav"
+            path.write_bytes(b"x" * 10)
+            target = CleanupTarget(path, "prueba", 10)
+            with patch.object(Path, "unlink", side_effect=PermissionError("en uso")):
+                freed, skipped = remove_targets([target])
+            self.assertEqual((freed, skipped), (0, [path]))
 
 
 if __name__ == "__main__":
