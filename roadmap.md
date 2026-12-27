@@ -18,7 +18,18 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 
 **Resultado.** `refine_beatmatch` (`src/cues.py`) busca a la vez el factor de tempo (±0,8 %, pasos de 0,05 %) y la fase (±medio beat). Al medir apareció una segunda causa: el motor R3 de Rubber Band (`high_quality=True`) adelanta los beats un ~0,16 %; con R2 la temporización es exacta y el render es ~2,5 veces más rápido. Los tres pares de la tabla quedan en 2, 1 y 3 ms a 16 compases.
 
-**Queda.** En algunos pares con ritmos muy distintos (por ejemplo `Trueno - PUMAS` → `Bad Bunny - BOKeTE`) la correlación de ataques encuentra un máximo a ~176 ms y no lo corrige. Hace falta un criterio de fase basado en los downbeats además de los ataques.
+**Segunda parte: fase por bombos.** En pares con ritmos muy distintos (por ejemplo `Trueno - PUMAS` → `Bad Bunny - BOKeTE`) la correlación de todos los ataques alineaba hi-hats y cajas de patrones diferentes y dejaba los bombos a ~176 ms. Se probó a estimar tempo y fase con las rejillas de beats del analizador, pero librosa a veces engancha los contratiempos y estropeaba pares que ya estaban bien (de 3 a 267 ms), así que se descartó. Lo que funcionó fue correlacionar solo los bombos (ataques por debajo de 150 Hz), tanto en la búsqueda como en la métrica:
+
+| Par (16 compases) | Antes | Con bombos |
+| :--- | :---: | :---: |
+| `Trueno - PUMAS` → `Bad Bunny - BOKeTE` | 176 ms | 24 ms |
+| `Rauw Alejandro - Macacoa 2000` → `Kendrick Lamar - Not Like Us` | 296 ms | 12 ms |
+| `Rauw Alejandro - Macacoa 2000` → `Bad Bunny - EoO` | 292 ms | 11 ms |
+| `Bad Bunny - EoO` → `The Living Tombstone - Five Nights at Freddy's` | 1 ms | 1 ms |
+| `The Living Tombstone - Five Nights at Freddy's` → `LA OBSESIÓN - Mameleee` | 3 ms | 3 ms |
+| `Jay Wheeler - Fuga` → `Bad Bunny - EoO` | 2 ms | 14 ms |
+
+**Queda.** `Meghan Trainor - All About That Bass` → `Arcangel - Yoshi` sigue en ~225 ms, pero no por la fase: el analizador guardó la primera a 89,6 BPM y la canción va a ~134 (proporción 3:2), así que ningún estiramiento pequeño la cuadra. Hace falta detectar en el análisis los errores de BPM de proporción 3:2 y 2:1, o permitir corregir el BPM a mano.
 
 ## 2. `drum_roll_cut` con loop de batería — hecho
 
@@ -43,5 +54,5 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 ## 4. Otros
 
 - Exportación a Rekordbox XML — hecho (`export-rekordbox`): BPM, rejilla, tonalidad, cuatro Hot Cues y la playlist ordenada.
-- Exportación a Serato — pendiente. Serato no importa XML: guarda cues y rejillas en etiquetas binarias (`GEOB`) dentro de cada archivo de audio, así que exige reescribir los archivos de la biblioteca. Se deja fuera hasta que se decida asumir ese riesgo.
+- Exportación a Serato — hecho (`export-serato <carpeta>`). Serato no importa XML: guarda cues y rejillas en etiquetas binarias dentro de cada archivo. Para no tocar la biblioteca, se copian las canciones a una carpeta nueva, numeradas en el orden del set, y solo se etiquetan las copias (`Serato Markers2` y `Serato BeatGrid`, formato documentado por el proyecto `serato-tags`). Falta comprobarlo abriendo las copias en Serato DJ.
 - Capturas de pantalla en `docs/capturas/` — hecho, con una biblioteca sintética.
