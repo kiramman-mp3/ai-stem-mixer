@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from src.config import BEATS_PER_BAR
+from src.config import BEATMATCH_TOLERANCE, BEATS_PER_BAR
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.sequencer import SequencedStep, TransitionEdge, compute_energy_level
 
@@ -115,7 +115,7 @@ def choose_transition_strategy(
         else track_b.vocal_ratio_intro
     )
 
-    can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
+    can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE)
 
     if can_beatmatch:
         # Stem Swap si ambas tienen alta carga vocal y no repetimos seguido
@@ -137,10 +137,8 @@ def choose_transition_strategy(
             return TransitionStrategy.FILTER_SWEEP
         return TransitionStrategy.BASS_SWAP
 
-    if edge is not None and (not edge.harmonic_compatible or not edge.bpm_within_limit):
-        return TransitionStrategy.DRUM_ROLL_CUT
-
-    return TransitionStrategy.BASS_SWAP
+    # Si el tempo no se puede cuadrar, un solape largo sonaría desfasado: corte seco.
+    return TransitionStrategy.DRUM_ROLL_CUT
 
 
 def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
@@ -1117,7 +1115,9 @@ class StemMixer:
             bpm_a=track_a.bpm,
             bpm_b=track_b.bpm,
             beatmatch_rate=compute_beatmatch_rate(track_a.bpm, track_b.bpm),
-            can_beatmatch=is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06),
+            can_beatmatch=is_beatmatchable(
+                track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE
+            ),
             camelot_dist=0.0 if edge is None else edge.camelot_distance,
             harmonic_ok=True if edge is None else edge.harmonic_compatible,
             energy_a=compute_energy_level(track_a.rms_energy),
@@ -1182,7 +1182,19 @@ class StemMixer:
         filt_intensity = 1.0
 
         # Las reglas deciden siempre, igual en la CLI y en la GUI.
-        if strategy_override is not None:
+        can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE)
+        if not can_beatmatch:
+            if strategy_override not in (None, TransitionStrategy.DRUM_ROLL_CUT):
+                logger.warning(
+                    "%s -> %s: el tempo difiere más de un %.0f%%; se ignora '%s' y se usa "
+                    "drum_roll_cut para no solapar pistas desfasadas.",
+                    track_a.file_name,
+                    track_b.file_name,
+                    BEATMATCH_TOLERANCE * 100,
+                    strategy_override.value,
+                )
+            strategy = TransitionStrategy.DRUM_ROLL_CUT
+        elif strategy_override is not None:
             strategy = strategy_override
         else:
             strategy = choose_transition_strategy(
@@ -1202,7 +1214,7 @@ class StemMixer:
         )
 
         stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-        if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
+        if strategy == TransitionStrategy.DRUM_ROLL_CUT or not can_beatmatch:
             stretch_rate = 1.0
 
         trans_bars = 2 if strategy == TransitionStrategy.DRUM_ROLL_CUT else 4

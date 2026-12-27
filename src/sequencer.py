@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from src.config import BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 
-MAX_BPM_DIFF_RATIO: float = 0.06
+MAX_BPM_DIFF_RATIO: float = BEATMATCH_TOLERANCE
 
 
 @dataclass(frozen=True, slots=True)
