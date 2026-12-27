@@ -126,6 +126,32 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_render.assert_called_once()
 
+    def test_build_mix_transition_bars_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            out_wav = root / "set.wav"
+
+            with patch("src.main.StemMixer") as mock_mixer:
+                mock_mixer.return_value.render_mix.return_value = MixRenderResult(
+                    output_path=out_wav,
+                    sample_rate=44100,
+                    duration_sec=200.0,
+                    tracks_count=2,
+                    transitions=[],
+                )
+                rc = main(
+                    ["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "8"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_mixer.call_args.kwargs["transition_bars"], 8)
+
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                main(["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "5"])
+
 
 if __name__ == "__main__":
     unittest.main()
