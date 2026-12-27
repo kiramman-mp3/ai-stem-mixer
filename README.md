@@ -27,7 +27,7 @@ Unir canciones locales con un *crossfade* simple provoca choques de graves, voce
 ### ¿Qué hace?
 1. Escanea recursivamente una carpeta local de música (`MP3`, `FLAC`, `WAV`) y calcula el hash `SHA-256` de cada archivo para evitar reprocesamientos.
 2. Extrae el BPM exacto (ajustado a la rejilla de beats y normalizado a `70-165 BPM`), rejilla de beats y compases, límites estructurales de frase, energía RMS, tonalidad Camelot y presencia vocal, guardando todo en `data/library.db`.
-3. Separa cada pista en 4 stems normalizados conjuntamente usando `demucs` (`htdemucs`, en `CUDA`, `MPS` o `CPU`) y los cachea por hash en `data/stems_cache/`.
+3. Separa cada pista en 4 stems normalizados conjuntamente usando `demucs` (`htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`) y los cachea por hash en `data/stems_cache/`.
 4. Ordena la playlist mediante un grafo ponderado (vecino más cercano multi-inicio + refinamiento `2-opt`) que prioriza compatibilidad Camelot, continuidad de BPM (incluyendo relaciones *half/double-time*) y curva de energía.
 5. Renderiza el set en streaming (solo 2 pistas en RAM a la vez) usando el audio original para los cuerpos y los stems calibrados únicamente en las ventanas de cruce, con transiciones de 16 compases por defecto, *time-stretching* Rubber Band, rampa gradual de tempo, bloqueo de fase de bombos y limitador maestro transparente.
 6. Mide cada transición (pico, carga del limitador, salto de volumen, choque de graves y desfase de baterías) y avisa de las que no cumplen los umbrales.
@@ -53,6 +53,7 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 
 * **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats*, límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
 * **Separación de stems con caché por hash**: ejecuta `htdemucs` en lote con normalización conjunta para preservar el balance original y omite pistas ya procesadas.
+* **Aceleración en GPU Intel con OpenVINO**: en equipos sin NVIDIA, `openvino-gpu` ejecuta la red de Demucs en la GPU integrada (Intel Arc) y deja el STFT en la CPU, porque OpenVINO no admite números complejos. En un Core Ultra 9 285H separa 40 s de audio en 2,4 s frente a 31,6 s en CPU, con stems equivalentes (43-56 dB de SNR frente a PyTorch). Se elige sola con `auto` si hay GPU Intel.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
 * **Beatmatching medido sobre el audio**: dentro de cada ventana de cruce se busca el factor de tempo (±0,8 %) y la fase (±medio beat) que alinean los bombos de A y B, y se estira con el motor R2 de Rubber Band, que respeta la temporización. Se usan los bombos y no todos los golpes porque hi-hats y cajas siguen patrones distintos en cada género (dembow, trap) y engañan a la correlación. Seis de ocho pares difíciles de la biblioteca de prueba quedan por debajo de 20 ms a 16 compases.
 * **Cinco estrategias de transición por stems**: unas reglas explícitas, iguales en la CLI y en la GUI, seleccionan y ejecutan `bass_swap`, `acapella_out`, `stem_swap`, `filter_sweep` o `drum_roll_cut`, aplicando *Hot Cues* en momentos destacados, filtros Butterworth continuos sin clics (`scipy.signal.sosfilt`), *ducking* vocal reactivo y excepción armónica.
@@ -71,6 +72,7 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 ## 🛠️ Tecnologías Utilizadas
 
 * **Interfaz gráfica y visualización**: `tkinter`, `ttk`, `Pillow`
+* **Aceleración**: `openvino` (GPU Intel Arc o CPU) para la red de Demucs
 * **Audio DSP y análisis musical**: `librosa`, `scipy`, `numpy`, `soundfile`, `pedalboard`, `pyrubberband`, `mutagen` (etiquetas de Serato)
 * **Separación de fuentes (ML)**: `demucs` (`htdemucs`), `torch`, `torchaudio`
 * **Reproducción en tiempo real y telemetría**: `sounddevice`, `psutil`
@@ -122,6 +124,7 @@ DJ/
 │   ├── db.py                # Esquema SQLite, migraciones y capa de acceso
 │   ├── analyzer.py          # Módulo 1: ingesta, BPM, Camelot, intro/outro y frases
 │   ├── separator.py         # Módulo 2: separación Demucs y normalización conjunta
+│   ├── openvino_demucs.py   # Red de Demucs en OpenVINO (GPU Intel) con STFT en CPU
 │   ├── sequencer.py         # Módulo 3: secuenciación por grafo Camelot/BPM/energía
 │   ├── mixer.py             # Módulo 4: StemMixer, render en streaming y bus master
 │   ├── transitions.py       # Reglas de elección y render de las 5 estrategias
@@ -155,6 +158,7 @@ DJ/
     ├── test_rekordbox.py    # Pruebas de la exportación a Rekordbox XML
     ├── test_serato.py       # Pruebas del formato Serato y de que los originales no cambian
     ├── test_player.py       # Pruebas de streaming, seek, volumen y waveform
+    ├── test_openvino_demucs.py # Pruebas de que el modelo partido y OpenVINO igualan a PyTorch
     ├── test_separator.py    # Pruebas de separación, caché y normalización conjunta
     └── test_sequencer.py    # Pruebas de Camelot, BPM y curva de energía
 ```
@@ -164,7 +168,7 @@ DJ/
 ## 💻 Requisitos del Sistema
 
 * **Python**: `3.10+` (probado en `Python 3.13.17` sobre Windows).
-* **Hardware**: CPU multinúcleo (GPU NVIDIA con `CUDA` o Apple Silicon `MPS` recomendadas para acelerar `htdemucs`).
+* **Hardware**: CPU multinúcleo. Para acelerar `htdemucs`: GPU NVIDIA con `CUDA`, Apple Silicon con `MPS` o GPU Intel (Arc o integrada de Core Ultra) con `openvino-gpu`. La NPU Intel AI Boost se probó y no se usa: no es más rápida que la CPU y hoy produce stems incorrectos.
 * **Dependencias de sistema opcionales**: `ffmpeg` en el `PATH` si se decodifican archivos `MP3` complejos con `demucs`; `rubberband` CLI es opcional ya que `pedalboard.time_stretch` integra Rubber Band nativamente.
 
 ---
@@ -212,6 +216,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | :--- | :--- |
 | `python -m src.main scan <carpeta>` | Escanea la carpeta, guarda metadatos en `SQLite` y separa los 4 stems con `htdemucs`. |
 | `python -m src.main scan <carpeta> --skip-stems` | Solo analiza metadatos musicales sin ejecutar Demucs. |
+| `python -m src.main scan <carpeta> --device openvino-gpu` | Separa los stems en la GPU Intel con OpenVINO (la primera vez convierte la red y la guarda en `data/openvino/`). |
 | `python -m src.main status` | Muestra la tabla de pistas indexadas, BPM, Camelot y estado de stems cacheados. |
 | `python -m src.main build-mix <salida.wav>` | Secuencia la playlist, exporta el set maestro en `.wav` o `.flac` e imprime las métricas de cada transición. |
 | `python -m src.main build-mix <salida.wav> --transition-bars 8` | Usa transiciones de 8 compases (`4`, `8`, `16` o `32`; por defecto `16`). |
@@ -224,7 +229,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main export-serato <carpeta>` | Copia las canciones a `<carpeta>` en el orden del set y etiqueta las copias para Serato; los originales no se modifican. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 83 pruebas unitarias y de integración (también con `pytest`). |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 86 pruebas unitarias y de integración (también con `pytest`). |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -286,6 +291,8 @@ Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y
 - [ ] Que la red supere a las reglas en validación cruzada (hoy empata: 0,439 frente a 0,438).
 - [x] Fase alineada por bombos en pares con ritmos muy distintos (de 176 a 24 ms en el peor caso medido).
 - [x] Corrección manual de BPM con `set-bpm` (errores de proporción 3:2 o 2:1).
+- [x] Separación de stems acelerada en GPU Intel con OpenVINO.
+- [ ] Separación en la NPU Intel AI Boost (hoy compila pero devuelve stems con ~34 % de error y no es más rápida que la CPU).
 - [ ] Detectar automáticamente esos errores de BPM durante el análisis.
 - [x] Exportación de cues y playlist a Rekordbox XML.
 - [x] Capturas de pantalla en `docs/capturas/`.
