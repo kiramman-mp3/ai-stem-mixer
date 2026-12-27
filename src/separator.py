@@ -31,7 +31,7 @@ class SeparationSummary:
 
 
 def select_compute_device(preferred: str | None = None) -> str:
-    """Selecciona el mejor dispositivo disponible: CUDA, MPS (Apple) o CPU."""
+    """Selecciona el mejor dispositivo: CUDA, MPS (Apple), GPU Intel vía OpenVINO o CPU."""
     if preferred is not None:
         return preferred
 
@@ -45,6 +45,10 @@ def select_compute_device(preferred: str | None = None) -> str:
     mps_backend = getattr(torch.backends, "mps", None)
     if mps_backend is not None and mps_backend.is_available():
         return "mps"
+    from src.openvino_demucs import openvino_devices_available
+
+    if "openvino-gpu" in openvino_devices_available():
+        return "openvino-gpu"
     return "cpu"
 
 
@@ -130,10 +134,25 @@ class StemSeparator:
 
         logger.info("Cargando modelo Demucs '%s' en %s", self.model_name, self.device)
         model = get_model(self.model_name)
-        model.to(self.device)
+        model.to(self.torch_device)
         model.eval()
+        if self.device.startswith("openvino-"):
+            from src.openvino_demucs import accelerate_with_openvino
+
+            try:
+                accelerate_with_openvino(model, self.device, name=self.model_name)
+            except Exception as exc:  # noqa: BLE001 - cualquier fallo de OpenVINO
+                logger.warning("OpenVINO no pudo acelerar Demucs (%s); se usa la CPU.", exc)
+                model = get_model(self.model_name)
+                model.eval()
+                self.device = "cpu"
         self._model = model
         return self._model
+
+    @property
+    def torch_device(self) -> str:
+        """Dispositivo de PyTorch: con OpenVINO, los tensores se quedan en la CPU."""
+        return "cpu" if self.device.startswith("openvino-") else self.device
 
     def _run_demucs_inference(self, audio_path: Path) -> tuple[dict[str, np.ndarray], int]:
         """Ejecuta la inferencia de Demucs sobre una pista y devuelve stems por nombre."""
@@ -163,7 +182,7 @@ class StemSeparator:
             sources = apply_model(
                 model,
                 wav_tensor.unsqueeze(0),
-                device=self.device,
+                device=self.torch_device,
                 split=True,
                 overlap=0.25,
                 progress=False,
