@@ -216,6 +216,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main build-mix <salida.wav>` | Secuencia la playlist, exporta el set maestro en `.wav` o `.flac` e imprime las métricas de cada transición. |
 | `python -m src.main build-mix <salida.wav> --transition-bars 8` | Usa transiciones de 8 compases (`4`, `8`, `16` o `32`; por defecto `16`). |
 | `python -m src.main build-mix <salida.wav> --quality-report calidad.json` | Guarda además las métricas en JSON para comparar versiones del motor. |
+| `python -m src.main set-bpm "All About That Bass" 134` | Vuelve a analizar una pista partiendo del BPM indicado, para corregir errores de proporción 3:2 o 2:1; conserva sus stems. |
 | `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas a partir de su rejilla de beats. |
 | `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir la estrategia a la red, solo si `train-brain` la validó; si no, deciden las reglas. |
 | `python -m src.main train-brain --pairs 40` | Mide 40 pares reales, valida la red con validación cruzada y la guarda (`data/dj_brain.pt` y `data/dj_brain.json`). |
@@ -223,7 +224,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main export-serato <carpeta>` | Copia las canciones a `<carpeta>` en el orden del set y etiqueta las copias para Serato; los originales no se modifican. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 81 pruebas unitarias y de integración (también con `pytest`). |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 83 pruebas unitarias y de integración (también con `pytest`). |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -284,7 +285,8 @@ Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y
 - [x] Entrenamiento de `DeepDJTransitionNet` con transiciones reales y validación antes de dejarla decidir.
 - [ ] Que la red supere a las reglas en validación cruzada (hoy empata: 0,439 frente a 0,438).
 - [x] Fase alineada por bombos en pares con ritmos muy distintos (de 176 a 24 ms en el peor caso medido).
-- [ ] Detectar errores de BPM de proporción 3:2 o 2:1 en el análisis (por ejemplo, una canción de ~134 BPM guardada a 89,6).
+- [x] Corrección manual de BPM con `set-bpm` (errores de proporción 3:2 o 2:1).
+- [ ] Detectar automáticamente esos errores de BPM durante el análisis.
 - [x] Exportación de cues y playlist a Rekordbox XML.
 - [x] Capturas de pantalla en `docs/capturas/`.
 - [x] Exportación a Serato en copias etiquetadas, sin modificar los originales.

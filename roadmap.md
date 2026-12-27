@@ -29,7 +29,7 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 | `The Living Tombstone - Five Nights at Freddy's` → `LA OBSESIÓN - Mameleee` | 3 ms | 3 ms |
 | `Jay Wheeler - Fuga` → `Bad Bunny - EoO` | 2 ms | 14 ms |
 
-**Queda.** `Meghan Trainor - All About That Bass` → `Arcangel - Yoshi` sigue en ~225 ms, pero no por la fase: el analizador guardó la primera a 89,6 BPM y la canción va a ~134 (proporción 3:2), así que ningún estiramiento pequeño la cuadra. Hace falta detectar en el análisis los errores de BPM de proporción 3:2 y 2:1, o permitir corregir el BPM a mano.
+**Queda.** `Meghan Trainor - All About That Bass` → `Arcangel - Yoshi` sigue en ~225 ms, pero no por la fase: el analizador guardó la primera a 89,6 BPM y la canción va a ~134 (proporción 3:2), así que ningún estiramiento pequeño la cuadra. Se añadió `set-bpm <pista> <bpm>`, que vuelve a analizar la pista dando a librosa ese tempo como punto de partida: con 134 encuentra 134,07 BPM y una rejilla de 416 beats (antes 276). Queda detectar estos errores automáticamente durante el análisis.
 
 ## 2. `drum_roll_cut` con loop de batería — hecho
 
