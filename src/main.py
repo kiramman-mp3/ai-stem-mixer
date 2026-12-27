@@ -135,6 +135,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rb_cmd.add_argument("output", type=Path, help="Ruta del archivo .xml de salida.")
 
+    serato_cmd = subparsers.add_parser(
+        "export-serato",
+        help="Copia las pistas a una carpeta y escribe en las copias los cues y la rejilla "
+        "de Serato (los originales no se tocan).",
+    )
+    serato_cmd.add_argument("output_dir", type=Path, help="Carpeta nueva para las copias.")
+
     clean_cmd = subparsers.add_parser(
         "clean",
         help="Borra previsualizaciones y stems huérfanos (todo se puede regenerar).",
@@ -354,6 +361,25 @@ def handle_export_rekordbox(args: argparse.Namespace, db: DatabaseManager) -> in
     return 0
 
 
+def handle_export_serato(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `export-serato <carpeta>`: copias etiquetadas en el orden del set."""
+    from src.serato import export_serato_copies
+
+    tracks = db.list_tracks()
+    if not tracks:
+        print("Error: no hay pistas indexadas. Ejecuta primero `scan <carpeta>`.", file=sys.stderr)
+        return 1
+    plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
+    written, warnings = export_serato_copies(plan, args.output_dir, on_progress=print)
+    for warning in warnings:
+        print(f"  ! {warning}")
+    print(
+        f"[export-serato] {len(written)} copias etiquetadas en {args.output_dir}. "
+        "Arrastra la carpeta a Serato; ordena por nombre para seguir el set."
+    )
+    return 0 if written else 1
+
+
 def handle_clean(args: argparse.Namespace, db: DatabaseManager) -> int:
     """Ejecuta `clean`: libera espacio borrando archivos regenerables."""
     targets = find_cleanup_targets(db, Path(args.db).resolve().parent, Path(args.cache_dir))
@@ -433,6 +459,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_train_brain(args, db)
     if args.command == "export-rekordbox":
         return handle_export_rekordbox(args, db)
+    if args.command == "export-serato":
+        return handle_export_serato(args, db)
     if args.command == "clean":
         return handle_clean(args, db)
     if args.command == "refine-bpm":
