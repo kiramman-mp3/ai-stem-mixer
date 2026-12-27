@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -121,10 +122,19 @@ class TestCLI(unittest.TestCase):
                     tracks_count=2,
                     transitions=[],
                 )
-                rc = main(["--db", str(db_path), "build-mix", str(out_wav)])
+                report = root / "quality.json"
+                with redirect_stdout(io.StringIO()):
+                    rc = main(
+                        [
+                            "--db", str(db_path), "build-mix", str(out_wav),
+                            "--quality-report", str(report),
+                        ]
+                    )
 
             self.assertEqual(rc, 0)
             mock_render.assert_called_once()
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["transitions"], [])
 
     def test_build_mix_transition_bars_option(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1118,6 +1118,8 @@ class StemMixerGUI:
                 self.nn_progress.stop()
                 result, peaks, play_after = payload
                 self._log(f"[Exportado] {result.output_path.name} ({result.duration_sec:.1f}s)")
+                for warning in result.quality_warnings:
+                    self._log(f"[Calidad] {warning}")
                 for dec in result.transitions:
                     if dec.brain_suggestion and dec.brain_suggestion != dec.strategy.value:
                         self._log(
