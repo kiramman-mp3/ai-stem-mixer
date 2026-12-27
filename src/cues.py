@@ -9,39 +9,6 @@ from src.dsp import stem_rms
 from src.quality import onset_envelope, onset_hop
 
 
-def phase_lock_b_entry(
-    drums_a: np.ndarray,
-    drums_b: np.ndarray,
-    b_entry: int,
-    sample_rate: int,
-    max_shift_ms: int = 160,
-) -> int:
-    """Sincroniza el bombo de B con el de A mediante correlación cruzada de envolvente."""
-    win_len = min(drums_a.shape[1], sample_rate * 4)
-    radius = int((max_shift_ms / 1000.0) * sample_rate)
-    if win_len < 512 or b_entry + win_len + radius >= drums_b.shape[1]:
-        return b_entry
-
-    step = max(1, sample_rate // 200)  # ~5 ms resolución
-    env_a = np.mean(np.abs(drums_a[:, :win_len]), axis=0)[::step]
-    start_b = max(0, b_entry - radius)
-    end_b = min(drums_b.shape[1], b_entry + win_len + radius)
-    env_b = np.mean(np.abs(drums_b[:, start_b:end_b]), axis=0)[::step]
-    if len(env_b) <= len(env_a):
-        return b_entry
-
-    best_lag = 0
-    best_corr = -1.0
-    max_lags = len(env_b) - len(env_a)
-    for lag in range(max_lags + 1):
-        corr = float(np.dot(env_a, env_b[lag:lag + len(env_a)]))
-        if corr > best_corr:
-            best_corr = corr
-            best_lag = lag
-
-    return start_b + best_lag * step
-
-
 def refine_beatmatch(
     drums_a: np.ndarray,
     drums_b: np.ndarray,

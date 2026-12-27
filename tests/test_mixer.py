@@ -26,7 +26,6 @@ from src.mixer import (
     find_highlight_cue_out,
     fit_stem_gains,
     fit_transition_bars,
-    phase_lock_b_entry,
     refine_beatmatch,
     render_transition_window,
     soft_limit_master,
@@ -282,13 +281,6 @@ class TestMixer(unittest.TestCase):
         cue_out = find_highlight_cue_out(stems, sr, track, prev_offset=cue_in, trans_samples=sr * 8)
         self.assertGreaterEqual(cue_out, sr * 48)
         self.assertLessEqual(cue_out, sr * 68)
-
-        d_a = np.zeros((2, sr * 6), dtype=np.float32)
-        d_b = np.zeros((2, sr * 10), dtype=np.float32)
-        d_a[:, 0] = 0.9
-        d_b[:, sr * 2 + 40] = 0.9  # 40ms desplazado respecto a sr*2
-        locked = phase_lock_b_entry(d_a, d_b, sr * 2, sr, max_shift_ms=100)
-        self.assertAlmostEqual(locked, sr * 2 + 40, delta=10)
 
     def test_fit_stem_gains_recovers_original_balance(self) -> None:
         rng = np.random.default_rng(99)

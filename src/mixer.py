@@ -32,7 +32,6 @@ from src.cues import (
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
-    phase_lock_b_entry,
     refine_beatmatch,
     snap_to_nearest_downbeat,
 )
@@ -79,7 +78,6 @@ __all__ = [
     "fit_stem_gains",
     "fit_transition_bars",
     "is_beatmatchable",
-    "phase_lock_b_entry",
     "refine_beatmatch",
     "render_transition_window",
     "snap_to_nearest_downbeat",
