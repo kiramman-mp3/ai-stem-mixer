@@ -7,7 +7,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -159,6 +159,7 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(mock_mixer.call_args.kwargs["transition_bars"], 8)
+            self.assertFalse(mock_mixer.call_args.kwargs["brain_decides"])
 
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                 main(["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "5"])
@@ -177,6 +178,32 @@ class TestCLI(unittest.TestCase):
                 rc = main(["--db", str(db_path), "refine-bpm"])
             self.assertEqual(rc, 0)
             self.assertAlmostEqual(DatabaseManager(db_path).list_tracks()[0].bpm, 101.0, delta=0.02)
+
+    def test_train_brain_command_measures_and_reports(self) -> None:
+        from src.brain_training import RealTrainingReport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            report = RealTrainingReport(12, 5, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
+            with ExitStack() as stack:
+                col = stack.enter_context(
+                    patch("src.brain_training.collect_samples", return_value=[object()] * 12)
+                )
+                fit = stack.enter_context(
+                    patch("src.brain_training.train_on_real", return_value=report)
+                )
+                stack.enter_context(patch("src.dj_brain.DJBrainService"))
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 0)
+            col.assert_called_once()
+            fit.assert_called_once()
+            self.assertIn("VALIDADA", out.getvalue())
 
 
 if __name__ == "__main__":
