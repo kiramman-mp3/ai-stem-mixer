@@ -129,6 +129,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--folds", type=int, default=5, help="Particiones de la validación cruzada."
     )
 
+    rb_cmd = subparsers.add_parser(
+        "export-rekordbox",
+        help="Exporta BPM, rejilla, tonalidad, Hot Cues y la playlist ordenada a Rekordbox XML.",
+    )
+    rb_cmd.add_argument("output", type=Path, help="Ruta del archivo .xml de salida.")
+
     clean_cmd = subparsers.add_parser(
         "clean",
         help="Borra previsualizaciones y stems huérfanos (todo se puede regenerar).",
@@ -331,6 +337,23 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     return 0
 
 
+def handle_export_rekordbox(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `export-rekordbox <salida.xml>`."""
+    from src.rekordbox import write_rekordbox_xml
+
+    tracks = db.list_tracks()
+    if not tracks:
+        print("Error: no hay pistas indexadas. Ejecuta primero `scan <carpeta>`.", file=sys.stderr)
+        return 1
+    plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
+    write_rekordbox_xml(args.output, tracks, plan)
+    print(
+        f"[export-rekordbox] {len(tracks)} pistas exportadas a {args.output}. "
+        "En Rekordbox: Preferencias > Avanzado > Base de datos > rekordbox xml."
+    )
+    return 0
+
+
 def handle_clean(args: argparse.Namespace, db: DatabaseManager) -> int:
     """Ejecuta `clean`: libera espacio borrando archivos regenerables."""
     targets = find_cleanup_targets(db, Path(args.db).resolve().parent, Path(args.cache_dir))
@@ -408,6 +431,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_build_mix(args, db)
     if args.command == "train-brain":
         return handle_train_brain(args, db)
+    if args.command == "export-rekordbox":
+        return handle_export_rekordbox(args, db)
     if args.command == "clean":
         return handle_clean(args, db)
     if args.command == "refine-bpm":
