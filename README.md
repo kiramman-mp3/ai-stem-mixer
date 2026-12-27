@@ -197,7 +197,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas a partir de su rejilla de beats. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 60 pruebas unitarias y de integración (también con `pytest`). |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 61 pruebas unitarias y de integración (también con `pytest`). |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -263,7 +263,7 @@ La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 81 |
+| Johan Rodríguez | 85 |
 
 ---
 
