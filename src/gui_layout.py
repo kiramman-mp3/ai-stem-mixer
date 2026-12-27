@@ -248,11 +248,12 @@ class StudioLayoutMixin:
         ):
             self.tree.heading(col, text=title)
             self.tree.column(col, width=width, anchor="w" if col == "name" else "center")
-        self.tree.pack(fill=tk.BOTH, expand=True)
-
-        # Controles de playlist: Subir/Bajar, Forzar Estrategia y Previsualizar Cruce
+        # Controles de playlist: Subir/Bajar, Forzar Estrategia y Previsualizar Cruce.
+        # Se empaquetan abajo antes que la tabla para que nunca queden fuera de la
+        # ventana cuando la pantalla no es muy alta (la tabla es la que se encoge).
         pl_ctrl = tk.Frame(pl_card, bg=BG_CARD)
-        pl_ctrl.pack(fill=tk.X, pady=(6, 0))
+        pl_ctrl.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        self.tree.pack(fill=tk.BOTH, expand=True)
         self._make_btn(pl_ctrl, "▲ Subir", lambda: self._move_selected(-1), BG_ELEVATED).pack(
             side=tk.LEFT, padx=(0, 4)
         )
