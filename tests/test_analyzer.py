@@ -19,6 +19,7 @@ from src.analyzer import (
     estimate_key_from_chroma,
     estimate_vocal_presence,
     normalize_bpm,
+    refine_bpm_from_beats,
 )
 from src.db import DatabaseManager, TrackMetadata
 
@@ -51,6 +52,20 @@ class TestAnalyzerHelpers(unittest.TestCase):
         key_min, cam_min = estimate_key_from_chroma(chroma_a_min)
         self.assertEqual(key_min, "A minor")
         self.assertEqual(cam_min, "8A")
+
+    def test_refine_bpm_from_beats_beats_librosa_quantization(self) -> None:
+        rng = np.random.default_rng(3)
+        period = 60.0 / 101.0
+        beats = np.arange(400) * period + 0.37
+        # Cuantizado a tramas de 512 muestras a 22050 Hz, como devuelve librosa
+        hop = 512 / 22050
+        quantized = np.round((beats + rng.normal(0, 0.004, beats.size)) / hop) * hop
+        # Beats perdidos: el ajuste debe seguir numerándolos bien
+        quantized = np.delete(quantized, [50, 51, 200, 333])
+        refined = refine_bpm_from_beats(quantized)
+        assert refined is not None
+        self.assertAlmostEqual(refined, 101.0, delta=0.05)
+        self.assertIsNone(refine_bpm_from_beats([0.0, 0.5, 1.0]))
 
     def test_normalize_bpm_bounds(self) -> None:
         self.assertEqual(normalize_bpm(95.0), 95.0)
