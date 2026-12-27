@@ -286,7 +286,7 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         title += (
             "  |  Sugerencia: no altera el audio"
             if trained
-            else "  |  Sin entrenar: pulsa Entrenar para ver sugerencias"
+            else "  |  Sin entrenar: pulsa Entrenar DeepDJNet"
         )
         c.create_text(18, 122, text=title, fill=COLOR_AI, anchor="w", font=("Segoe UI", 8, "bold"))
 
