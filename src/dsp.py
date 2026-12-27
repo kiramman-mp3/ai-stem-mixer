@@ -67,7 +67,11 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
             np.ascontiguousarray(stereo, dtype=np.float32),
             float(sample_rate),
             stretch_factor=float(rate),
-            high_quality=True,
+            # El motor R3 (high_quality=True) desplaza el contenido ~0,16 % aunque la
+            # longitud final sea exacta: en 16 compases desfasa las baterías decenas de
+            # ms. El motor R2 respeta la temporización y, con transitorios "crisp",
+            # suena limpio en los ratios pequeños del beatmatching (<6 %).
+            high_quality=False,
             transient_mode="crisp",
         )
         return _ensure_stereo(stretched)
@@ -113,7 +117,7 @@ def apply_tempo_ramp(
             np.ascontiguousarray(stereo, dtype=np.float32),
             float(sample_rate),
             stretch_factor=factors,
-            high_quality=True,
+            high_quality=False,  # mismo motor R2 que time_stretch_stem (ver allí)
             transient_mode="crisp",
         )
         return _ensure_stereo(ramped)
