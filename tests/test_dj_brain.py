@@ -79,6 +79,17 @@ class TestDJBrain(unittest.TestCase):
             self.assertTrue(0.40 <= pred.swap_point <= 0.80)
             self.assertTrue(0.20 <= pred.ducking_depth <= 0.75)
 
+    def test_training_is_reproducible_with_same_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = [
+                DJBrainService(weights_path=Path(tmp) / f"b{i}.pt").train_curriculum(
+                    epochs=2, num_samples=128, batch_size=32, seed=7
+                )
+                for i in range(2)
+            ]
+            self.assertEqual(reports[0].train_loss, reports[1].train_loss)
+            self.assertEqual(reports[0].val_accuracy, reports[1].val_accuracy)
+
     def test_untrained_brain_never_trains_on_predict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             weights = Path(tmp) / "dj_brain.pt"

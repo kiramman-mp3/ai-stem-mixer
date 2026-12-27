@@ -405,9 +405,19 @@ class DJBrainService:
         num_samples: int = 960,
         batch_size: int = 64,
         lr: float = 4e-4,
+        seed: int = 42,
     ) -> TrainingReport:
-        """Entrena la red neuronal profunda y guarda el checkpoint `.pt`."""
-        seqs, ctxs, y_strat, y_params = _generate_curriculum_dataset(num_samples=num_samples)
+        """Entrena la red desde cero con `seed` fija y guarda el checkpoint `.pt`.
+
+        Con la misma semilla el resultado es reproducible: los pesos iniciales,
+        los datos sintéticos y el orden de los lotes salen de ella.
+        """
+        torch.manual_seed(seed)
+        self.model = DeepDJTransitionNet().to(self.device)
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+        seqs, ctxs, y_strat, y_params = _generate_curriculum_dataset(
+            num_samples=num_samples, seed=seed
+        )
         split = int(num_samples * 0.85)
         tr_seq, val_seq = seqs[:split].to(self.device), seqs[split:].to(self.device)
         tr_ctx, val_ctx = ctxs[:split].to(self.device), ctxs[split:].to(self.device)
@@ -420,7 +430,7 @@ class DJBrainService:
         self.model.train()
         last_loss = 0.0
         for _ in range(epochs):
-            perm = torch.randperm(split, device=self.device)
+            perm = torch.randperm(split, device=self.device, generator=generator)
             epoch_loss = 0.0
             batches = 0
             for start in range(0, split, batch_size):
