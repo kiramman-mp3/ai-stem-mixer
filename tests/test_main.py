@@ -7,7 +7,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -178,6 +178,26 @@ class TestCLI(unittest.TestCase):
                 rc = main(["--db", str(db_path), "refine-bpm"])
             self.assertEqual(rc, 0)
             self.assertAlmostEqual(DatabaseManager(db_path).list_tracks()[0].bpm, 101.0, delta=0.02)
+
+    def test_set_bpm_reanalyzes_with_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "Artista - Tema.wav")
+            _seed_track_with_stems(db, root, "Otra.wav")
+            track = next(t for t in db.list_tracks() if t.file_name.startswith("Artista"))
+            fixed = dataclasses.replace(track, bpm=134.07)
+            with patch("src.main.AudioAnalyzer.analyze_file", return_value=fixed) as analyze:
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = main(["--db", str(db_path), "set-bpm", "artista", "134"])
+            self.assertEqual(rc, 0)
+            analyze.assert_called_once_with(track.file_path, force=True, bpm_hint=134.0)
+            self.assertIn("124.00 -> 134.07", out.getvalue())
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-bpm", ".wav", "134"]), 1)
+                self.assertEqual(main(["--db", str(db_path), "set-bpm", "Otra", "400"]), 1)
 
     def test_train_brain_command_measures_and_reports(self) -> None:
         from src.brain_training import RealTrainingReport

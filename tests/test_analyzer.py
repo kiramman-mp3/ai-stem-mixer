@@ -156,6 +156,28 @@ class TestAnalyzerHelpers(unittest.TestCase):
             self.assertEqual(summary.failed, 0)
             mock_analyze.assert_called_once_with(song_new.resolve(), force=False)
 
+    def test_bpm_hint_reanalysis_keeps_track_id(self) -> None:
+        import soundfile as sf
+
+        from src.analyzer import AudioAnalyzer
+
+        sr = 22050
+        bpm = 134.0
+        t = np.arange(int(sr * 40)) / sr
+        phase = (t % (60.0 / bpm)) / (60.0 / bpm)
+        clicks = (np.sin(2 * np.pi * 60.0 * t) * np.exp(-phase * 40.0) * 0.8).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "click.wav"
+            sf.write(str(path), clicks, sr)
+            db = DatabaseManager(root / "lib.db")
+            analyzer = AudioAnalyzer(db)
+            first = analyzer.analyze_file(path)
+            hinted = analyzer.analyze_file(path, force=True, bpm_hint=bpm)
+            self.assertEqual(hinted.id, first.id)
+            self.assertAlmostEqual(hinted.bpm, bpm, delta=1.0)
+            self.assertEqual(len(db.list_tracks()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

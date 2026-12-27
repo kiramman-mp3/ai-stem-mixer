@@ -333,8 +333,18 @@ class AudioAnalyzer:
         y, sr = librosa.load(str(file_path), sr=ANALYSIS_SAMPLE_RATE, mono=True)
         return np.asarray(y, dtype=np.float32), int(sr), duration_sec, native_sr
 
-    def analyze_file(self, file_path: Path | str, force: bool = False) -> TrackMetadata:
-        """Analiza un archivo de audio, extrae metadatos y los persiste en SQLite."""
+    def analyze_file(
+        self,
+        file_path: Path | str,
+        force: bool = False,
+        bpm_hint: float | None = None,
+    ) -> TrackMetadata:
+        """Analiza un archivo de audio, extrae metadatos y los persiste en SQLite.
+
+        `bpm_hint` es el tempo del que parte el seguimiento de beats. Sirve para
+        corregir errores de proporción (3:2, 2:1) que el análisis automático no
+        distingue: con la pista correcta, librosa encuentra la rejilla verdadera.
+        """
         path = Path(file_path).resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Archivo no encontrado: {path}")
@@ -357,7 +367,8 @@ class AudioAnalyzer:
         if duration_sec <= 0.0 or len(y) == 0:
             raise ValueError(f"El archivo de audio está vacío o corrupto: {path}")
 
-        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, trim=False)
+        hint = {} if bpm_hint is None else {"start_bpm": float(bpm_hint)}
+        tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, trim=False, **hint)
         beat_times = librosa.frames_to_time(beat_frames, sr=sr)
         raw_bpm = refine_bpm_from_beats(beat_times) or float(np.atleast_1d(tempo)[0])
         bpm = normalize_bpm(raw_bpm)
