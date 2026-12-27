@@ -281,13 +281,15 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         acts: list[float] = list(state.get("dj_activations", [0.35] * 7))
         probs: dict[str, float] = dict(state.get("dj_probs", {}))
         trained = bool(state.get("dj_trained", False))
+        validated = bool(state.get("dj_validated", False))
 
         title = f"DeepDJTransitionNet ({dj_params:,} parámetros)"
-        title += (
-            "  |  Sugerencia: no altera el audio"
-            if trained
-            else "  |  Sin entrenar: pulsa Entrenar DeepDJNet"
-        )
+        if validated:
+            title += "  |  Validada: decide si marcas 'La red decide'"
+        elif trained:
+            title += "  |  Sugerencia: no altera el audio"
+        else:
+            title += "  |  Sin entrenar: pulsa Entrenar DeepDJNet"
         c.create_text(18, 122, text=title, fill=COLOR_AI, anchor="w", font=("Segoe UI", 8, "bold"))
 
         layer_labels = ["Tr-3L", "Ctx", "Fus", "Res1", "Res2", "Res3", "Out"]

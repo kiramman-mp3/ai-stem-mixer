@@ -81,6 +81,7 @@ class StemMixerGUI(StudioLayoutMixin):
         self.device_var = tk.StringVar(value="auto")
         self.strategy_var = tk.StringVar(value="auto")
         self.bars_var = tk.StringVar(value=str(DEFAULT_TRANSITION_BARS))
+        self.brain_decides_var = tk.BooleanVar(value=False)
         self.volume_var = tk.DoubleVar(value=85.0)
         self.nn_status_var = tk.StringVar(value="Inactivo")
         self.nn_device_var = tk.StringVar(value="")
@@ -263,11 +264,14 @@ class StemMixerGUI(StudioLayoutMixin):
         self.nn_status_var.set("Generando vista previa rápida del cruce...")
         out_wav = preview_path("transition_preview.wav")
         bars = int(self.bars_var.get())
+        decides = bool(self.brain_decides_var.get())
 
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db, brain=self._brain, transition_bars=bars)
+                mixer = StemMixer(
+                    local_db, brain=self._brain, transition_bars=bars, brain_decides=decides
+                )
                 res = mixer.render_transition_preview(
                     step_a, step_b, out_wav, strategy_override=override
                 )
@@ -351,11 +355,14 @@ class StemMixerGUI(StudioLayoutMixin):
         plan_copy = list(self._plan)
         overrides_copy = dict(self._strategy_overrides)
         bars = int(self.bars_var.get())
+        decides = bool(self.brain_decides_var.get())
 
         def worker() -> None:
             try:
                 local_db = DatabaseManager(self.db.db_path)
-                mixer = StemMixer(local_db, brain=self._brain, transition_bars=bars)
+                mixer = StemMixer(
+                    local_db, brain=self._brain, transition_bars=bars, brain_decides=decides
+                )
                 result = mixer.render_mix(
                     plan_copy,
                     out_path,
@@ -551,14 +558,28 @@ class StemMixerGUI(StudioLayoutMixin):
         report_cb(rep.summary)
 
     def _run_train_brain(self, report_cb: Any) -> None:
-        try:
-            rep = self._brain.train_curriculum(epochs=14, num_samples=1024)
-            msg = (
-                f"Entrenamiento OK ({rep.param_count:,} params) | "
-                f"loss={rep.train_loss:.4f} | val_acc={rep.val_accuracy * 100:.1f}%"
-            )
+        """Mide transiciones reales de la biblioteca y ajusta la red (se ejecuta en un hilo)."""
+        from src.brain_training import choose_pairs, collect_samples, train_on_real
+
+        def progress(msg: str) -> None:
             self._events.put(("log", f"[DeepDJNet] {msg}"))
             report_cb(msg)
+
+        try:
+            local_db = DatabaseManager(self.db.db_path)
+            tracks = [
+                t
+                for t in local_db.list_tracks()
+                if stems_exist_on_disk(local_db.get_stems_by_hash(t.file_hash))
+            ]
+            plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
+            pairs = choose_pairs(plan, tracks, max_pairs=24)
+            progress(f"Midiendo {len(pairs)} pares reales (puede tardar varios minutos)...")
+            mixer = StemMixer(local_db, transition_bars=DEFAULT_TRANSITION_BARS)
+            cache = Path(self.db.db_path).resolve().parent / "brain_dataset.npz"
+            samples = collect_samples(mixer, pairs, cache, on_progress=progress)
+            report = train_on_real(self._brain, samples, on_progress=progress)
+            progress(report.summary)
         except Exception as exc:
             report_cb(f"Error entrenando DeepDJNet: {exc}")
 
@@ -591,6 +612,7 @@ class StemMixerGUI(StudioLayoutMixin):
             "dj_activations": last.layer_activations if last else [0.35] * 7,
             "dj_probs": last.probabilities if last else {},
             "dj_trained": self._brain.is_trained,
+            "dj_validated": self._brain.validated,
         }
 
     def _poll_ui_loop(self) -> None:
