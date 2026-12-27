@@ -16,6 +16,8 @@ from src.config import (
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
     DEFAULT_TRANSITION_BARS,
+    MAX_BPM,
+    MIN_BPM,
 )
 from src.db import DatabaseManager
 from src.housekeeping import find_cleanup_targets, remove_targets
@@ -159,6 +161,13 @@ def build_parser() -> argparse.ArgumentParser:
             "de beats guardada (sin volver a analizar el audio)."
         ),
     )
+    set_bpm_cmd = subparsers.add_parser(
+        "set-bpm",
+        help="Vuelve a analizar una pista partiendo del BPM indicado (corrige errores 3:2 o 2:1).",
+    )
+    set_bpm_cmd.add_argument("track", help="Parte del nombre del archivo; debe ser única.")
+    set_bpm_cmd.add_argument("bpm", type=float, help="Tempo real aproximado de la pista.")
+
     subparsers.add_parser(
         "status",
         help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
@@ -418,6 +427,34 @@ def handle_refine_bpm(db: DatabaseManager) -> int:
     return 0
 
 
+SET_BPM_TOLERANCE = 0.03
+
+
+def handle_set_bpm(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `set-bpm <pista> <bpm>`: re-analiza la pista con el tempo sugerido.
+
+    Rejilla, downbeats e intro/outro se recalculan juntos porque dependen del
+    tempo. La pista conserva su id, así que sus stems en caché siguen valiendo.
+    """
+    if not MIN_BPM <= args.bpm <= MAX_BPM:
+        print(f"Error: el BPM debe estar entre {MIN_BPM:.0f} y {MAX_BPM:.0f}.", file=sys.stderr)
+        return 1
+    needle = args.track.lower()
+    matches = [t for t in db.list_tracks() if needle in t.file_name.lower()]
+    if len(matches) != 1:
+        names = ", ".join(t.file_name for t in matches[:5]) or "ninguna"
+        print(f"Error: '{args.track}' coincide con {len(matches)} pistas ({names}).",
+              file=sys.stderr)
+        return 1
+    track = matches[0]
+    updated = AudioAnalyzer(db).analyze_file(track.file_path, force=True, bpm_hint=args.bpm)
+    print(f"[set-bpm] {track.file_name}: {track.bpm:.2f} -> {updated.bpm:.2f} BPM "
+          f"({len(updated.beat_grid)} beats, Camelot {updated.camelot_code}).")
+    if abs(updated.bpm - args.bpm) / args.bpm > SET_BPM_TOLERANCE:
+        print(f"  ! El análisis no confirma {args.bpm:.2f} BPM; revisa el valor.")
+    return 0
+
+
 def handle_status(db: DatabaseManager) -> int:
     """Ejecuta el comando `status`."""
     tracks = db.list_tracks()
@@ -463,6 +500,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_export_serato(args, db)
     if args.command == "clean":
         return handle_clean(args, db)
+    if args.command == "set-bpm":
+        return handle_set_bpm(args, db)
     if args.command == "refine-bpm":
         return handle_refine_bpm(db)
     if args.command == "status":
