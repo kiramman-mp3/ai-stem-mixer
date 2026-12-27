@@ -6,7 +6,12 @@ from enum import Enum
 
 import numpy as np
 
-from src.config import BEATMATCH_TOLERANCE, DEFAULT_TRANSITION_BARS, DRUM_ROLL_CUT_BARS
+from src.config import (
+    BEATMATCH_TOLERANCE,
+    BEATS_PER_BAR,
+    DEFAULT_TRANSITION_BARS,
+    DRUM_ROLL_CUT_BARS,
+)
 from src.db import TrackMetadata
 from src.dsp import (
     _echo_wet,
@@ -27,7 +32,7 @@ class TransitionStrategy(str, Enum):
     BASS_SWAP = "bass_swap"          # Blend / EQ Mix
     STEM_SWAP = "stem_swap"          # Stem Swap (intercambio en 2 bloques)
     ACAPELLA_OUT = "acapella_out"    # Loop Roll / Acapella Intro
-    DRUM_ROLL_CUT = "drum_roll_cut"  # Echo Out / Reverb Freeze
+    DRUM_ROLL_CUT = "drum_roll_cut"  # Drum Roll / Breakdown Cut (loop de batería)
     FILTER_SWEEP = "filter_sweep"    # Bass Swap + Filter Sweep hacia drop
 
 
@@ -97,6 +102,85 @@ def fit_transition_bars(
     return bars
 
 
+def build_drum_loop(
+    bar: np.ndarray,
+    bars: int,
+    beats_per_bar: int = BEATS_PER_BAR,
+    seam_samples: int = 128,
+) -> np.ndarray:
+    """Repite un compás de batería `bars` veces; el último es un redoble.
+
+    El redoble toca los dos primeros beats del compás y después repite cuatro
+    veces el primer medio beat (corcheas), para empujar hacia la entrada de B.
+    Cada trozo acaba con un fade de `seam_samples` para que los empalmes no
+    hagan clic; el principio no se suaviza porque es un golpe de downbeat.
+    """
+    bar_len = bar.shape[1]
+    beat = max(1, bar_len // beats_per_bar)
+    half = max(1, beat // 2)
+    roll = [bar[:, : 2 * beat]] + [bar[:, :half]] * 4
+    pieces = [bar] * max(0, bars - 1) + roll
+
+    def faded(piece: np.ndarray) -> np.ndarray:
+        out = piece.astype(np.float32, copy=True)
+        n = min(seam_samples, out.shape[1] // 2)
+        if n > 1:
+            out[:, -n:] *= _linear_fade(n, 1.0, 0.0)
+            out[:, : min(16, n)] *= _linear_fade(min(16, n), 0.0, 1.0)
+        return out
+
+    loop = np.concatenate([faded(p) for p in pieces], axis=1)
+    total = bar_len * bars
+    if loop.shape[1] < total:
+        loop = np.pad(loop, ((0, 0), (0, total - loop.shape[1])))
+    return loop[:, :total]
+
+
+def _render_drum_roll_cut(
+    stems_a: dict[str, np.ndarray],
+    stems_b: dict[str, np.ndarray],
+    sample_rate: int,
+    bar_samples: int,
+    bpm_a: float,
+) -> np.ndarray:
+    """Corte para tempos o tonalidades que no encajan (Drum Roll / Breakdown Cut).
+
+    Durante el primer beat se cortan melodía, voz y bajo de A, que dejan solo una
+    cola de eco; la batería de A sigue en loop de un compás durante
+    `DRUM_ROLL_CUT_BARS` compases, con redoble en el último; y B entra de golpe
+    con sus cuatro stems.
+    """
+    bars = DRUM_ROLL_CUT_BARS
+    bar_len = max(16, min(bar_samples, stems_a["drums"].shape[1]))
+    loop_len = bar_len * bars
+    beat = max(1, bar_len // BEATS_PER_BAR)
+    b_len = min(loop_len, stems_b["drums"].shape[1])
+
+    drum_loop = build_drum_loop(stems_a["drums"][:, :bar_len], bars)
+
+    # Corte de melodía, voz y bajo de A a lo largo del primer beat.
+    cut_len = min(bar_len, stems_a["bass"].shape[1])
+    cut = _smooth_step_mask(cut_len, beat // 2, ramp_samples=beat)
+    dry_melody = np.zeros((2, loop_len), dtype=np.float32)
+    dry_melody[:, :cut_len] = (stems_a["vocals"][:, :cut_len] + stems_a["other"][:, :cut_len]) * cut
+    bass = np.zeros((2, loop_len), dtype=np.float32)
+    bass[:, :cut_len] = stems_a["bass"][:, :cut_len] * cut
+
+    # El eco de lo cortado se apaga a lo largo del loop y desaparece antes del drop.
+    wet = _echo_wet(dry_melody, sample_rate, bpm_a)[:, :loop_len]
+    wet_env = np.ones(loop_len, dtype=np.float32)
+    wet_env[-bar_len:] = _linear_fade(bar_len, 1.0, 0.0)
+    build = drum_loop + dry_melody + bass + wet * 0.7 * wet_env
+
+    drop_b = (
+        stems_b["vocals"][:, :b_len]
+        + stems_b["drums"][:, :b_len]
+        + stems_b["bass"][:, :b_len]
+        + stems_b["other"][:, :b_len]
+    )
+    return np.concatenate([build, drop_b], axis=1)
+
+
 def render_transition_window(
     stems_a: dict[str, np.ndarray],
     stems_b: dict[str, np.ndarray],
@@ -116,40 +200,7 @@ def render_transition_window(
     siempre dura `DRUM_ROLL_CUT_BARS`.
     """
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
-        # Echo Out rápido (2 compases) -> Golpe 1 de B con cola reverb limpia
-        bars = DRUM_ROLL_CUT_BARS
-        win_len = max(16, min(bar_samples * bars, stems_a["drums"].shape[1]))
-        b_len = min(win_len, stems_b["drums"].shape[1])
-
-        # Seco intacto al inicio (sin salto de nivel) y envío de eco que crece hacia el final
-        drums_a = stems_a["drums"][:, :win_len] * _linear_fade(win_len, 1.0, 0.0)
-        bass_a = stems_a["bass"][:, :win_len] * _smooth_step_mask(
-            win_len, int(win_len * 0.50), ramp_samples=2048
-        )
-        dry_vo = stems_a["vocals"][:, :win_len] + stems_a["other"][:, :win_len]
-        wet_vo = _echo_wet(dry_vo, sample_rate, bpm_a)
-        echo_vox_other = dry_vo * _linear_fade(win_len, 1.0, 0.0) + wet_vo * _linear_fade(
-            win_len, 0.0, 0.8
-        )
-
-        build_part = drums_a + bass_a + echo_vox_other
-
-        # Cola del eco que sigue sonando sobre el golpe 1 de B
-        tail_start = max(0, win_len - max(1, bar_samples // 2))
-        tail_source = _echo_wet(dry_vo[:, tail_start:], sample_rate, bpm_a, tail_sec=4.0)
-        tail_pad = np.zeros((2, b_len), dtype=np.float32)
-        tail_source = tail_source[:, dry_vo.shape[1] - tail_start:]
-        t_len = min(tail_source.shape[1], b_len)
-        tail_pad[:, :t_len] = tail_source[:, :t_len] * _linear_fade(t_len, 0.6, 0.0)
-
-        drop_b = (
-            stems_b["vocals"][:, :b_len]
-            + stems_b["drums"][:, :b_len]
-            + stems_b["bass"][:, :b_len]
-            + stems_b["other"][:, :b_len]
-            + tail_pad
-        )
-        return np.concatenate([build_part, drop_b], axis=1)
+        return _render_drum_roll_cut(stems_a, stems_b, sample_rate, bar_samples, bpm_a)
 
     bars = max(1, int(transition_bars))
     window_len = max(16, bar_samples * bars)

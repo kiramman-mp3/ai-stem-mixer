@@ -365,7 +365,7 @@ class TestMixer(unittest.TestCase):
         cut = render_transition_window(
             stems, stems, sr, TransitionStrategy.DRUM_ROLL_CUT, bar, transition_bars=16
         )
-        self.assertEqual(cut.shape[1], bar * 2 * 2)  # 2 compases de eco + 2 de entrada de B
+        self.assertEqual(cut.shape[1], bar * 4 * 2)  # 4 compases de loop + 4 de entrada de B
 
         with self.assertRaises(ValueError):
             StemMixer(None, transition_bars=5)  # type: ignore[arg-type]
@@ -448,6 +448,46 @@ class TestMixer(unittest.TestCase):
             lo, hi = max(0, ms - 40), min(env.size, ms + 40)
             errors.append(abs(lo + int(np.argmax(env[lo:hi])) - ms))
         self.assertLess(max(errors), 4, "el time-stretch desplaza los golpes")
+
+    def test_drum_roll_cut_loops_drums_and_cuts_bass(self) -> None:
+        sr = 8000
+        bar = sr * 2  # 120 BPM
+        n = bar * 8
+        rng = np.random.default_rng(5)
+        drums_a = np.zeros((2, n), dtype=np.float32)
+        drums_a[:, :bar] = rng.normal(0, 0.2, (2, bar)).astype(np.float32)
+        drums_a[:, bar:] = 0.9  # si el loop no se usara, se oiría esto
+        stems_a = {
+            "drums": drums_a,
+            "bass": np.ones((2, n), dtype=np.float32) * 0.5,
+            "vocals": np.zeros((2, n), dtype=np.float32),
+            "other": np.zeros((2, n), dtype=np.float32),
+        }
+        stems_b = {k: np.ones((2, n), dtype=np.float32) * 0.1 for k in stems_a}
+        out = render_transition_window(stems_a, stems_b, sr, TransitionStrategy.DRUM_ROLL_CUT, bar)
+
+        # Compases 2 y 3: el mismo compás de batería de A, sin bajo ni la batería real.
+        inner = slice(200, bar - 200)
+        np.testing.assert_allclose(out[:, bar:2 * bar][:, inner], drums_a[:, inner], atol=1e-6)
+        np.testing.assert_allclose(out[:, 2 * bar:3 * bar][:, inner], drums_a[:, inner], atol=1e-6)
+        # Redoble: la segunda mitad del compás 4 repite el primer medio beat.
+        half = bar // 8
+        roll_start = 3 * bar + bar // 2
+        np.testing.assert_allclose(
+            out[:, roll_start + 100:roll_start + half - 200],
+            out[:, roll_start + half + 100:roll_start + 2 * half - 200],
+            atol=1e-6,
+        )
+        # B entra de golpe con sus 4 stems.
+        np.testing.assert_allclose(out[:, 4 * bar:], 0.4, atol=1e-6)
+
+    def test_build_drum_loop_has_no_clicks_at_seams(self) -> None:
+        from src.transitions import build_drum_loop
+
+        bar = np.ones((2, 1600), dtype=np.float32) * 0.5
+        loop = build_drum_loop(bar, 4)
+        self.assertEqual(loop.shape, (2, 6400))
+        self.assertLess(float(np.max(np.abs(np.diff(loop, axis=1)))), 0.05)
 
 
 if __name__ == "__main__":
