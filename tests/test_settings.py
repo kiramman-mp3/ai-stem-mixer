@@ -44,6 +44,13 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(loaded.volume, 50)
         self.assertTrue(loaded.tutorial_done)
 
+    def test_unsupported_transition_bars_fall_back_to_default(self) -> None:
+        self.path.parent.mkdir(parents=True)
+        for bad in (12, True, 0):
+            self.path.write_text(json.dumps({"transition_bars": bad}), encoding="utf-8")
+            loaded = load_settings(self.path)
+            self.assertEqual(loaded.transition_bars, AppSettings().transition_bars)
+
 
 if __name__ == "__main__":
     unittest.main()

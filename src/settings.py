@@ -7,7 +7,12 @@ import logging
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
-from src.config import DATA_DIR, DEFAULT_DEMUCS_MODEL, DEFAULT_TRANSITION_BARS
+from src.config import (
+    ALLOWED_TRANSITION_BARS,
+    DATA_DIR,
+    DEFAULT_DEMUCS_MODEL,
+    DEFAULT_TRANSITION_BARS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,10 @@ def load_settings(path: Path | None = None) -> AppSettings:
         if value is None or not isinstance(value, accepted):
             value = getattr(defaults, name)
         values[name] = value
+    if values["transition_bars"] not in ALLOWED_TRANSITION_BARS or isinstance(
+        values["transition_bars"], bool
+    ):
+        values["transition_bars"] = DEFAULT_TRANSITION_BARS
     return AppSettings(**values)
 
 
