@@ -263,7 +263,7 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 98 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 99 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -361,7 +361,7 @@ Puntuación media de `TransitionQuality.score` con validación cruzada de 5 part
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 141 |
+| Johan Rodríguez | 145 |
 
 ---
 
