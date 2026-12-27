@@ -54,7 +54,7 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 * **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats*, límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
 * **Separación de stems con caché por hash**: ejecuta `htdemucs` en lote con normalización conjunta para preservar el balance original y omite pistas ya procesadas.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
-* **Beatmatching medido sobre el audio**: dentro de cada ventana de cruce se busca el factor de tempo (±0,8 %) y la fase (±medio beat) que alinean las baterías de A y B, y se estira con el motor R2 de Rubber Band, que respeta la temporización. Las transiciones de 16 compases de la biblioteca de prueba quedan en 1-3 ms de desfase.
+* **Beatmatching medido sobre el audio**: dentro de cada ventana de cruce se busca el factor de tempo (±0,8 %) y la fase (±medio beat) que alinean los bombos de A y B, y se estira con el motor R2 de Rubber Band, que respeta la temporización. Se usan los bombos y no todos los golpes porque hi-hats y cajas siguen patrones distintos en cada género (dembow, trap) y engañan a la correlación. Seis de ocho pares difíciles de la biblioteca de prueba quedan por debajo de 20 ms a 16 compases.
 * **Cinco estrategias de transición por stems**: unas reglas explícitas, iguales en la CLI y en la GUI, seleccionan y ejecutan `bass_swap`, `acapella_out`, `stem_swap`, `filter_sweep` o `drum_roll_cut`, aplicando *Hot Cues* en momentos destacados, filtros Butterworth continuos sin clics (`scipy.signal.sosfilt`), *ducking* vocal reactivo y excepción armónica.
 * **Transiciones de longitud configurable**: 4, 8, 16 o 32 compases (`--transition-bars` o el selector de la GUI); por defecto 16, con el intercambio de bajo en el golpe del compás 17.
 * **Métricas objetivas de calidad**: cada transición se mide sobre el audio real y los avisos se muestran en la CLI, en la GUI y opcionalmente en un informe JSON (`--quality-report`).
@@ -63,6 +63,7 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 * **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`.
 * **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet`) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio.
 * **Exportación a Rekordbox**: BPM, rejilla, tonalidad, cuatro Hot Cues (intro, mix in, mix out, outro) y la playlist ordenada en un XML importable.
+* **Exportación a Serato sin tocar la biblioteca**: copia las canciones `FLAC`/`MP3` a una carpeta nueva, numeradas en el orden del set, y escribe solo en las copias los Hot Cues y la rejilla en el formato de etiquetas de Serato.
 * **Limpieza de archivos regenerables**: las previsualizaciones de la GUI van a una carpeta temporal que se vacía al cerrar, y `clean` borra las antiguas y los stems huérfanos.
 
 ---
@@ -70,7 +71,7 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 ## 🛠️ Tecnologías Utilizadas
 
 * **Interfaz gráfica y visualización**: `tkinter`, `ttk`, `Pillow`
-* **Audio DSP y análisis musical**: `librosa`, `scipy`, `numpy`, `soundfile`, `pedalboard`, `pyrubberband`
+* **Audio DSP y análisis musical**: `librosa`, `scipy`, `numpy`, `soundfile`, `pedalboard`, `pyrubberband`, `mutagen` (etiquetas de Serato)
 * **Separación de fuentes (ML)**: `demucs` (`htdemucs`), `torch`, `torchaudio`
 * **Reproducción en tiempo real y telemetría**: `sounddevice`, `psutil`
 * **Persistencia y CLI**: `sqlite3`, `argparse`
@@ -130,6 +131,7 @@ DJ/
 │   ├── dj_brain.py          # DeepDJTransitionNet (PyTorch) y su validación
 │   ├── brain_training.py    # Entrenamiento con transiciones reales medidas
 │   ├── rekordbox.py         # Exportación a Rekordbox XML
+│   ├── serato.py            # Copias con cues y rejilla en etiquetas de Serato
 │   ├── housekeeping.py      # Previsualizaciones temporales y limpieza
 │   ├── main.py              # Módulo 5: CLI (scan, build-mix, train-brain, export-rekordbox...)
 │   ├── player.py            # Reproductor streaming sounddevice (Play/Pause/Seek/Vol)
@@ -151,6 +153,7 @@ DJ/
     ├── test_mixer.py        # Pruebas DSP, 5 estrategias y render end-to-end
     ├── test_quality.py      # Pruebas de métricas de calidad
     ├── test_rekordbox.py    # Pruebas de la exportación a Rekordbox XML
+    ├── test_serato.py       # Pruebas del formato Serato y de que los originales no cambian
     ├── test_player.py       # Pruebas de streaming, seek, volumen y waveform
     ├── test_separator.py    # Pruebas de separación, caché y normalización conjunta
     └── test_sequencer.py    # Pruebas de Camelot, BPM y curva de energía
@@ -217,9 +220,10 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir la estrategia a la red, solo si `train-brain` la validó; si no, deciden las reglas. |
 | `python -m src.main train-brain --pairs 40` | Mide 40 pares reales, valida la red con validación cruzada y la guarda (`data/dj_brain.pt` y `data/dj_brain.json`). |
 | `python -m src.main export-rekordbox rekordbox.xml` | Exporta la biblioteca y la playlist ordenada a Rekordbox XML. |
+| `python -m src.main export-serato <carpeta>` | Copia las canciones a `<carpeta>` en el orden del set y etiqueta las copias para Serato; los originales no se modifican. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 75 pruebas unitarias y de integración (también con `pytest`). |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 81 pruebas unitarias y de integración (también con `pytest`). |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -246,7 +250,7 @@ Cada transición se mide sobre el audio antes del limitador y frente a los cuerp
 | `limited_ratio` | Fracción de muestras que el limitador tuvo que comprimir. | `> 1%` |
 | `loudness_jump_db` | Mayor diferencia de RMS con los cuerpos de A y B. | `> 3 dB` |
 | `bass_excess_db` | Graves (`< 150 Hz`) de la transición frente a los cuerpos; un valor alto indica dos bajos a la vez. | `> 3 dB` |
-| `beat_offset_ms` | Desfase entre las baterías de A y B en el solape (correlación de ataques). | `> 20 ms` |
+| `beat_offset_ms` | Desfase entre los bombos de A y B en el solape (correlación de ataques por debajo de 150 Hz). | `> 20 ms` |
 
 ### DeepDJTransitionNet (`src/dj_brain.py`)
 
@@ -279,10 +283,11 @@ Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y
 - [x] `drum_roll_cut` con loop de batería de 4 compases y redoble, como describe la guía original.
 - [x] Entrenamiento de `DeepDJTransitionNet` con transiciones reales y validación antes de dejarla decidir.
 - [ ] Que la red supere a las reglas en validación cruzada (hoy empata: 0,439 frente a 0,438).
-- [ ] Corregir la fase en pares con ritmos muy distintos, donde las baterías quedan a ~176 ms.
+- [x] Fase alineada por bombos en pares con ritmos muy distintos (de 176 a 24 ms en el peor caso medido).
+- [ ] Detectar errores de BPM de proporción 3:2 o 2:1 en el análisis (por ejemplo, una canción de ~134 BPM guardada a 89,6).
 - [x] Exportación de cues y playlist a Rekordbox XML.
 - [x] Capturas de pantalla en `docs/capturas/`.
-- [ ] Exportación a Serato (exige escribir etiquetas dentro de los archivos de audio; ver `roadmap.md`).
+- [x] Exportación a Serato en copias etiquetadas, sin modificar los originales.
 
 ---
 
