@@ -1,40 +1,45 @@
 # 🎧 AI Stem-Mixer
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Demucs](https://img.shields.io/badge/Demucs-htdemucs-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](https://github.com/facebookresearch/demucs)
+[![PyTorch](https://img.shields.io/badge/PyTorch-Demucs%20htdemucs-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](https://github.com/facebookresearch/demucs)
+[![OpenVINO](https://img.shields.io/badge/OpenVINO-GPU%20Intel-0071C5?style=flat-square&logo=intel&logoColor=white)](https://docs.openvino.ai/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Pedalboard](https://img.shields.io/badge/Pedalboard-DSP-1DB954?style=flat-square)](https://github.com/spotify/pedalboard)
 [![Tkinter](https://img.shields.io/badge/GUI-Tkinter-2563EB?style=flat-square)](https://docs.python.org/3/library/tkinter.html)
+[![Plataforma](https://img.shields.io/badge/Plataforma-Escritorio%20local-6366F1?style=flat-square)](https://github.com/kiramman-mp3/ai-stem-mixer/releases)
+[![Licencia](https://img.shields.io/badge/Licencia-MIT-16A34A?style=flat-square)](LICENSE)
 
-**AI Stem-Mixer** es un sistema local de DJ automático en Python basado en separación de fuentes (*stems*), análisis armónico mediante la Rueda de Camelot y renderizado de transiciones profesionales sin depender de APIs de streaming con DRM. Está pensado para entusiastas de la música, desarrolladores de audio DSP y DJs que desean generar y previsualizar sets continuos desde su biblioteca local (`MP3`, `FLAC`, `WAV`).
+**AI Stem-Mixer** es un DJ automático que funciona por completo en tu equipo: analiza tu música local (`MP3`, `FLAC`, `WAV`), separa cada canción en voz, batería, bajo y resto de instrumentos con Demucs, ordena las canciones para que encajen en tempo y tono, y las une con transiciones de DJ hechas a partir de esas pistas separadas. Está pensado para quien quiere una sesión continua con su propia música sin servicios de streaming, y para quien quiere ver cómo se construye un motor de mezcla de audio de principio a fin.
 
-El proyecto se construyó de forma modular en dos fases —preprocesamiento offline con redes neuronales y motor de mezcla/reproducción de baja latencia— combinando una interfaz de línea de comandos (`CLI`) con una consola gráfica de estudio (`GUI`).
+Es un proyecto personal de portafolio sobre procesamiento digital de audio (DSP) y aprendizaje automático aplicado a la música. Combina una interfaz gráfica guiada para cualquier persona con una línea de comandos (`CLI`) para automatizar.
 
 > [!TIP]
-> Forma más rápida de arrancarlo en local:
+> Forma más rápida de verlo funcionar:
 > ```powershell
+> git clone https://github.com/kiramman-mp3/ai-stem-mixer.git
+> cd ai-stem-mixer
 > pip install -r requirements.txt
 > python -m src.main gui
 > ```
+> La primera vez se abre un tutorial que te lleva paso a paso.
 
 ---
 
 ## 📖 Descripción
 
 ### ¿Qué problema resuelve?
-Unir canciones locales con un *crossfade* simple provoca choques de graves, voces superpuestas, desfases de ritmo y saltos bruscos de tonalidad o volumen. AI Stem-Mixer automatiza el análisis musical, la separación en cuatro pistas independientes (`vocals`, `drums`, `bass`, `other`) y la ejecución de mezclas por frases y *Hot Cues* respetando reglas de cabina profesional.
+Unir canciones con un simple fundido provoca choques de graves, voces encima de voces, baterías desfasadas y saltos bruscos de tono o volumen. Un DJ evita eso eligiendo el orden, cuadrando el tempo y quitando o metiendo el bajo, la voz o la batería en el momento justo. AI Stem-Mixer automatiza ese trabajo y además mide cada transición para avisar de las que no salen bien.
 
 ### ¿Qué hace?
-1. Escanea recursivamente una carpeta local de música (`MP3`, `FLAC`, `WAV`) y calcula el hash `SHA-256` de cada archivo para evitar reprocesamientos.
-2. Extrae el BPM exacto (ajustado a la rejilla de beats y normalizado a `70-165 BPM`), rejilla de beats y compases, límites estructurales de frase, energía RMS, tonalidad Camelot y presencia vocal, guardando todo en `data/library.db`.
-3. Separa cada pista en 4 stems normalizados conjuntamente usando `demucs` (`htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`) y los cachea por hash en `data/stems_cache/`.
-4. Ordena la playlist mediante un grafo ponderado (vecino más cercano multi-inicio + refinamiento `2-opt`) que prioriza compatibilidad Camelot, continuidad de BPM (incluyendo relaciones *half/double-time*) y curva de energía.
-5. Renderiza el set en streaming (solo 2 pistas en RAM a la vez) usando el audio original para los cuerpos y los stems calibrados únicamente en las ventanas de cruce, con transiciones de 16 compases por defecto, *time-stretching* Rubber Band, rampa gradual de tempo, bloqueo de fase de bombos y limitador maestro transparente.
-6. Mide cada transición (pico, carga del limitador, salto de volumen, choque de graves y desfase de baterías) y avisa de las que no cumplen los umbrales.
-7. Permite escuchar el set en vivo con `sounddevice` (Play/Pause, seek instantáneo en el waveform, control de volumen, previsualización de cruces individuales y monitor de la red neuronal).
+1. Escanea una carpeta de música y calcula el hash `SHA-256` de cada archivo para no repetir trabajo.
+2. Mide el BPM exacto (sobre la rejilla de beats, normalizado a `70-165 BPM`), compases, frases, energía, tonalidad Camelot y presencia de voz, y lo guarda en `data/library.db`.
+3. Separa cada canción en 4 stems (`vocals`, `drums`, `bass`, `other`) con `htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`, y los guarda en `data/stems_cache/`.
+4. Ordena la sesión con un grafo ponderado (vecino más cercano multi-inicio y mejora `2-opt`) que premia la compatibilidad Camelot, la continuidad de BPM y una curva de energía suave.
+5. Renderiza la sesión en streaming (solo 2 canciones en memoria) con una de cinco estrategias por transición, beatmatching medido sobre los bombos, *time-stretch* Rubber Band y limitador maestro.
+6. Mide cada transición (pico, limitador, salto de volumen, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
+7. Deja escuchar la sesión en la app, guardarla en `WAV`/`FLAC` o llevarla a Rekordbox (XML) o Serato (copias etiquetadas).
 
 ### ¿Para quién está pensado?
-Para usuarios con bibliotecas locales de música en `MP3`, `FLAC` o `WAV`, estudiantes e ingenieros de procesamiento digital de señales (DSP) y creadores que quieran experimentar con mezclas automáticas por stems 100% offline.
+Para personas con música local que quieran una sesión continua sin saber de DJ (la interfaz guiada y los ajustes por defecto bastan), para DJs que quieran preparar el orden y los cues antes de abrir Rekordbox o Serato, y para estudiantes de DSP o aprendizaje automático que quieran un ejemplo completo y medido.
 
 ---
 
@@ -42,10 +47,16 @@ Para usuarios con bibliotecas locales de música en `MP3`, `FLAC` o `WAV`, estud
 
 | | |
 | :---: | :---: |
-| <img width="420" src="docs/capturas/estudio-principal.png" alt="Ventana principal"> | <img width="420" src="docs/capturas/monitor-red-neuronal.png" alt="Monitor de redes neuronales"> |
-| <sub>Estudio principal: decks, waveform con las transiciones resaltadas, playlist secuenciada y registro con el desfase medido de cada cruce.</sub> | <sub>Monitor: arquitectura de Demucs, sugerencia de `DeepDJTransitionNet`, uso de CPU/RAM/GPU y VU por stem.</sub> |
+| <img width="420" src="docs/capturas/01-inicio.png" alt="Inicio con los cuatro pasos"> | <img width="420" src="docs/capturas/07-tutorial.png" alt="Tutorial guiado"> |
+| <sub>Inicio: los cuatro pasos con su estado y un botón que lleva al siguiente.</sub> | <sub>Tutorial del primer inicio: resalta el botón que toca usar y explica qué hace.</sub> |
+| <img width="420" src="docs/capturas/02-tu-musica.png" alt="Paso 1, tu música"> | <img width="420" src="docs/capturas/03-preparar-mezcla.png" alt="Paso 2, preparar la mezcla"> |
+| <sub>Paso 1: carpeta de música y estado de cada canción, con tempo y tono en lenguaje sencillo.</sub> | <sub>Paso 2: orden propuesto y tipo de transición de cada pareja, con su explicación.</sub> |
+| <img width="420" src="docs/capturas/04-escuchar.png" alt="Paso 3, escuchar"> | <img width="420" src="docs/capturas/05-exportar.png" alt="Paso 4, exportar"> |
+| <sub>Paso 3: doble deck y onda de la sesión con las transiciones marcadas en morado.</sub> | <sub>Paso 4: guardar como audio o llevar a Rekordbox o Serato.</sub> |
+| <img width="420" src="docs/capturas/06-ajustes.png" alt="Ajustes"> | <img width="420" src="docs/capturas/monitor-red-neuronal.png" alt="Monitor de redes neuronales"> |
+| <sub>Ajustes: opciones con valores recomendados que se guardan solas.</sub> | <sub>Monitor: arquitectura de Demucs, sugerencia de `DeepDJTransitionNet`, uso de CPU/RAM/GPU y VU por stem.</sub> |
 
-Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sample Band`), sin datos reales.
+Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`Demo Artist`, `Sample Band`), sin datos reales.
 
 ---
 
@@ -60,9 +71,13 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 * **Transiciones de longitud configurable**: 4, 8, 16 o 32 compases (`--transition-bars` o el selector de la GUI); por defecto 16, con el intercambio de bajo en el golpe del compás 17.
 * **Métricas objetivas de calidad**: cada transición se mide sobre el audio real y los avisos se muestran en la CLI, en la GUI y opcionalmente en un informe JSON (`--quality-report`).
 * **Calidad de estudio y bajo consumo de RAM**: calibra las ganancias de los stems contra el archivo original (`fit_stem_gains` cacheado en `SQLite`), reproduce el maestro original en los cuerpos y escribe el archivo final en streaming procesando solo 2 pistas simultáneamente.
-* **Consola gráfica DJ en Tkinter**: muestra portadas embebidas (`FLAC`/`MP3`) en doble deck, waveform interactivo con bloques de transición resaltados, `Play/Pause`, control de volumen, reordenamiento manual de playlist, override de estrategia y previsualización rápida de un cruce.
+* **Interfaz guiada en cuatro pasos**: `Tu música`, `Preparar la mezcla`, `Escuchar` y `Exportar`, cada uno en su página, con el siguiente paso resaltado en el menú y un botón en el inicio que lleva a él. Los términos técnicos se muestran en lenguaje sencillo («Intercambio de bajos», «La menor», «Gráfica Intel (rápido)»).
+* **Tutorial guiado en el primer inicio**: siete pasos que resaltan el botón o la zona que hay que usar y explican qué hace; se puede repetir desde Ajustes o con `¿Cómo se usa?`.
+* **Pestaña de Ajustes que se guarda sola**: con qué preparar las canciones (solo aparecen las opciones que funcionan en el equipo), calidad de la separación, duración de las transiciones y si la IA elige; todo persiste en `data/settings.json`.
+* **Interfaz nítida en pantallas con escalado**: el proceso se declara *DPI-aware* en Windows y todas las medidas se escalan con los DPI reales, así que no se ve borrosa al 125 % o 150 %.
+* **Reproductor con doble deck**: portadas embebidas (`FLAC`/`MP3`), waveform interactivo con las transiciones resaltadas, `Play/Pause`, saltos de ±15 s, salto a la siguiente transición, volumen, reordenamiento manual y previsualización de un cruce.
 * **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`.
-* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet`) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio.
+* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet` del monitor) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio. Con 107 pares de la biblioteca de prueba gana (0,504 frente a 0,480).
 * **Exportación a Rekordbox**: BPM, rejilla, tonalidad, cuatro Hot Cues (intro, mix in, mix out, outro) y la playlist ordenada en un XML importable.
 * **Exportación a Serato sin tocar la biblioteca**: copia las canciones `FLAC`/`MP3` a una carpeta nueva, numeradas en el orden del set, y escribe solo en las copias los Hot Cues y la rejilla en el formato de etiquetas de Serato.
 * **Limpieza de archivos regenerables**: las previsualizaciones de la GUI van a una carpeta temporal que se vacía al cerrar, y `clean` borra las antiguas y los stems huérfanos.
@@ -71,13 +86,14 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 
 ## 🛠️ Tecnologías Utilizadas
 
-* **Interfaz gráfica y visualización**: `tkinter`, `ttk`, `Pillow`
-* **Aceleración**: `openvino` (GPU Intel Arc o CPU) para la red de Demucs
+* **Interfaz gráfica**: `tkinter`, `ttk`, `Pillow`, `ctypes` (DPI en Windows)
 * **Audio DSP y análisis musical**: `librosa`, `scipy`, `numpy`, `soundfile`, `pedalboard`, `pyrubberband`, `mutagen` (etiquetas de Serato)
 * **Separación de fuentes (ML)**: `demucs` (`htdemucs`), `torch`, `torchaudio`
-* **Reproducción en tiempo real y telemetría**: `sounddevice`, `psutil`
-* **Persistencia y CLI**: `sqlite3`, `argparse`
+* **Aceleración**: `openvino` (GPU Intel Arc o CPU) para la red de Demucs
+* **Reproducción y telemetría**: `sounddevice`, `psutil`
+* **Base de datos y CLI**: `sqlite3`, `argparse`, ajustes en `JSON`
 * **Pruebas y calidad de código**: `unittest` (compatible con `pytest`), `flake8`
+* **Despliegue**: aplicación de escritorio publicada como release de GitHub; no usa servidor
 
 ---
 
@@ -85,100 +101,111 @@ Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sam
 
 ```mermaid
 graph TD
-    A["Carpeta Local (MP3/FLAC/WAV)"] --> B["analyzer.py (DSP + Camelot + Frases)"]
+    A["Carpeta local (MP3/FLAC/WAV)"] --> B["analyzer.py (BPM, Camelot, frases)"]
     B --> C[("SQLite data/library.db")]
     C --> D["separator.py (Demucs htdemucs)"]
-    D --> E["Caché data/stems_cache/<hash>/"]
-    C --> F["sequencer.py (Grafo Camelot + BPM + Energía)"]
+    O["openvino_demucs.py (red en GPU Intel)"] -.-> D
+    D --> E["data/stems_cache/<hash>/"]
+    C --> F["sequencer.py (grafo Camelot + BPM + energía)"]
     E --> G["mixer.py (StemMixer en streaming)"]
     F --> G
-    T["transitions.py (Reglas + 5 Estrategias)"] --> G
-    U["cues.py (Hot Cues + Fase)"] --> G
-    V["dsp.py (Tempo, Filtros, Limitador)"] --> T
-    G --> Q["quality.py (Métricas por transición)"]
-    N["dj_brain.py (Sugerencia, no altera el audio)"] -.-> G
-    G --> H["Master WAV/FLAC"]
-    H --> I["player.py (sounddevice Streaming)"]
-    I --> J["gui.py + gui_layout.py + nn_monitor.py"]
+    T["transitions.py (reglas + 5 estrategias)"] --> G
+    U["cues.py (cues + fase por bombos)"] --> G
+    V["dsp.py (tempo, filtros, limitador)"] --> T
+    N["dj_brain.py (DeepDJTransitionNet)"] -.-> T
+    G --> Q["quality.py (métricas por transición)"]
+    G --> H["Sesión WAV/FLAC"]
+    H --> I["player.py (sounddevice)"]
+    C --> R["rekordbox.py / serato.py (exportación)"]
+    I --> J["gui.py + gui_layout.py + gui_tutorial.py"]
+    S["settings.py (data/settings.json)"] --> J
     G --> K["main.py (CLI)"]
 ```
 
-La arquitectura separa el cómputo pesado en una fase offline (`analyzer.py` y `separator.py`) que persiste metadatos y stems en disco, de una fase ágil de secuenciación, mezcla en streaming y reproducción. Las reglas de `transitions.py` deciden cada cruce; la red de `dj_brain.py` solo deja su sugerencia en el registro (línea discontinua).
+El trabajo pesado (análisis y separación) se hace una sola vez y queda guardado por hash; mezclar, escuchar y exportar después es rápido. Las reglas de `transitions.py` deciden cada transición; la red de `dj_brain.py` solo decide si se activa y ha demostrado ganar a las reglas (línea discontinua).
 
 ---
 
 ## 📁 Estructura del Proyecto
 
 ```bash
-DJ/
-├── .flake8                  # Configuración de estilo (max-line-length = 100)
-├── .gitignore               # Exclusión de cachés, entornos virtuales y audios
-├── requirements.txt         # Dependencias de Python
+ai-stem-mixer/
+├── .flake8                  # Estilo (max-line-length = 100)
+├── .gitignore               # Excluye data/, audios, cachés y entornos virtuales
+├── LICENSE                  # Licencia MIT
+├── README.md                # Este documento
+├── roadmap.md               # Pendientes detallados, resultados medidos y su motivo
+├── requirements.txt         # Dependencias de ejecución
 ├── requirements-dev.txt     # Dependencias de desarrollo (flake8, pytest)
-├── README.md                # Documentación del proyecto
-├── roadmap.md               # Pendientes detallados y su motivo
 ├── docs/capturas/           # Capturas de la GUI con biblioteca sintética
 ├── src/
 │   ├── __init__.py          # Versión del paquete
 │   ├── config.py            # Rutas, constantes DSP y parámetros de Demucs
-│   ├── db.py                # Esquema SQLite, migraciones y capa de acceso
-│   ├── analyzer.py          # Módulo 1: ingesta, BPM, Camelot, intro/outro y frases
-│   ├── separator.py         # Módulo 2: separación Demucs y normalización conjunta
-│   ├── openvino_demucs.py   # Red de Demucs en OpenVINO (GPU Intel) con STFT en CPU
-│   ├── sequencer.py         # Módulo 3: secuenciación por grafo Camelot/BPM/energía
-│   ├── mixer.py             # Módulo 4: StemMixer, render en streaming y bus master
+│   ├── db.py                # Esquema SQLite, migraciones y acceso
+│   ├── analyzer.py          # Ingesta, BPM, Camelot, intro/outro y frases
+│   ├── separator.py         # Separación Demucs y normalización conjunta
+│   ├── openvino_demucs.py   # Red de Demucs en OpenVINO con STFT en CPU
+│   ├── sequencer.py         # Orden de la sesión por grafo Camelot/BPM/energía
+│   ├── mixer.py             # StemMixer: render en streaming y bus master
 │   ├── transitions.py       # Reglas de elección y render de las 5 estrategias
-│   ├── cues.py              # Hot Cues de entrada/salida y alineación de fase
-│   ├── dsp.py               # Time-stretch, filtros, fades, eco y limitador
+│   ├── cues.py              # Cues de entrada/salida y alineación de fase
+│   ├── dsp.py               # Time-stretch, filtros, fundidos, eco y limitador
 │   ├── quality.py           # Métricas objetivas de cada transición
 │   ├── dj_brain.py          # DeepDJTransitionNet (PyTorch) y su validación
 │   ├── brain_training.py    # Entrenamiento con transiciones reales medidas
 │   ├── rekordbox.py         # Exportación a Rekordbox XML
 │   ├── serato.py            # Copias con cues y rejilla en etiquetas de Serato
 │   ├── housekeeping.py      # Previsualizaciones temporales y limpieza
-│   ├── main.py              # Módulo 5: CLI (scan, build-mix, train-brain, export-rekordbox...)
-│   ├── player.py            # Reproductor streaming sounddevice (Play/Pause/Seek/Vol)
-│   ├── artwork.py           # Extractor de portadas FLAC/MP3 y vinilo fallback
-│   ├── gui.py               # Interfaz gráfica: estado, eventos, render y reproducción
-│   ├── gui_layout.py        # Construcción de los widgets de la ventana
+│   ├── main.py              # CLI (scan, build-mix, set-bpm, train-brain, export-*...)
+│   ├── player.py            # Reproductor en streaming (Play/Pause/Seek/Volumen)
+│   ├── artwork.py           # Portadas FLAC/MP3 y vinilo de reserva
+│   ├── settings.py          # Ajustes guardados entre sesiones (data/settings.json)
+│   ├── gui.py               # Ventana: estado, eventos, render y reproducción
+│   ├── gui_layout.py        # Páginas, menú lateral y componentes de la interfaz
+│   ├── gui_tutorial.py      # Tutorial guiado que resalta cada paso
+│   ├── gui_text.py          # Nombres sencillos de estrategias, tonos y opciones
 │   ├── gui_helpers.py       # Helpers sin Tkinter (timeline, VU, plan)
-│   ├── gui_theme.py         # Paleta de colores
-│   └── nn_monitor.py        # Ventana dedicada con gráficos de red neuronal y VU
+│   ├── gui_theme.py         # Paleta de colores y fuentes
+│   └── nn_monitor.py        # Ventana con gráficos de las redes y VU por stem
 └── tests/
-    ├── test_analyzer.py     # Pruebas unitarias de análisis DSP y Camelot
-    ├── test_artwork.py      # Pruebas de extracción de portadas y fallback
-    ├── test_db.py           # Pruebas de persistencia SQLite y caché de ganancias
-    ├── test_brain_training.py # Pruebas del entrenamiento con datos reales y su validación
-    ├── test_dj_brain.py     # Pruebas de arquitectura, gradientes y verificación IA
-    ├── test_gui.py          # Pruebas de helpers de GUI, timeline y VU reales
-    ├── test_housekeeping.py # Pruebas de limpieza y del comando clean
-    ├── test_main.py         # Pruebas de subcomandos CLI
-    ├── test_mixer.py        # Pruebas DSP, 5 estrategias y render end-to-end
-    ├── test_quality.py      # Pruebas de métricas de calidad
-    ├── test_rekordbox.py    # Pruebas de la exportación a Rekordbox XML
-    ├── test_serato.py       # Pruebas del formato Serato y de que los originales no cambian
-    ├── test_player.py       # Pruebas de streaming, seek, volumen y waveform
-    ├── test_openvino_demucs.py # Pruebas de que el modelo partido y OpenVINO igualan a PyTorch
-    ├── test_separator.py    # Pruebas de separación, caché y normalización conjunta
-    └── test_sequencer.py    # Pruebas de Camelot, BPM y curva de energía
+    ├── test_analyzer.py     # Análisis DSP, Camelot y BPM con pista
+    ├── test_artwork.py      # Portadas y vinilo de reserva
+    ├── test_brain_training.py # Entrenamiento con datos reales y su validación
+    ├── test_db.py           # Persistencia SQLite y caché de ganancias
+    ├── test_dj_brain.py     # Arquitectura, gradientes y verificación de la red
+    ├── test_gui.py          # Helpers de GUI, timeline y VU reales
+    ├── test_gui_app.py      # Humo de la ventana: páginas, ajustes y tutorial
+    ├── test_gui_text.py     # Nombres sencillos de la interfaz
+    ├── test_housekeeping.py # Limpieza y comando clean
+    ├── test_main.py         # Subcomandos de la CLI
+    ├── test_mixer.py        # DSP, 5 estrategias y render de extremo a extremo
+    ├── test_openvino_demucs.py # El modelo partido y OpenVINO igualan a PyTorch
+    ├── test_player.py       # Streaming, seek, volumen y waveform
+    ├── test_quality.py      # Métricas de calidad y fase por bombos
+    ├── test_rekordbox.py    # Exportación a Rekordbox XML
+    ├── test_separator.py    # Separación, caché y normalización conjunta
+    ├── test_sequencer.py    # Camelot, BPM y curva de energía
+    ├── test_serato.py       # Formato Serato y originales intactos
+    └── test_settings.py     # Ajustes: valores por defecto, guardado y archivo dañado
 ```
 
 ---
 
 ## 💻 Requisitos del Sistema
 
-* **Python**: `3.10+` (probado en `Python 3.13.17` sobre Windows).
-* **Hardware**: CPU multinúcleo. Para acelerar `htdemucs`: GPU NVIDIA con `CUDA`, Apple Silicon con `MPS` o GPU Intel (Arc o integrada de Core Ultra) con `openvino-gpu`. La NPU Intel AI Boost se probó y no se usa: no es más rápida que la CPU y hoy produce stems incorrectos.
-* **Dependencias de sistema opcionales**: `ffmpeg` en el `PATH` si se decodifican archivos `MP3` complejos con `demucs`; `rubberband` CLI es opcional ya que `pedalboard.time_stretch` integra Rubber Band nativamente.
+* **Python**: `3.10+` (probado con `Python 3.13.17` en Windows 11).
+* **Hardware**: CPU multinúcleo y unos 200 MB de disco por canción para los stems (unos 20 GB por cada 100 canciones; medido con 25 canciones: 4,9 GB). Para separar más rápido: GPU NVIDIA con `CUDA`, Apple Silicon con `MPS` o GPU Intel (Arc o integrada de Core Ultra) con `openvino-gpu`.
+* **Opcional**: `ffmpeg` en el `PATH` para algunos `MP3`; `rubberband` CLI no hace falta porque `pedalboard` lo integra.
+* **Solo para producción**: nada más. La app no tiene servidor ni base de datos externa; todo queda en `data/`.
 
 ---
 
 ## 🚀 Instalación y Configuración
 
-1. Clona el repositorio y entra en la carpeta del proyecto:
+1. Clona el repositorio y entra en la carpeta:
    ```powershell
-   git clone <url-del-repositorio>
-   cd DJ
+   git clone https://github.com/kiramman-mp3/ai-stem-mixer.git
+   cd ai-stem-mixer
    ```
 
 2. Crea y activa un entorno virtual:
@@ -187,15 +214,15 @@ DJ/
    .\.venv\Scripts\Activate.ps1
    ```
 
-3. Instala las dependencias (añade `requirements-dev.txt` si vas a ejecutar pruebas o el linter):
+3. Instala las dependencias (añade `requirements-dev.txt` para pruebas y linter):
    ```powershell
    pip install -r requirements.txt
    pip install -r requirements-dev.txt
    ```
 
-4. No se requieren variables de entorno ni claves API; el sistema opera 100% en local. Los archivos generados en `data/` (`library.db` y `stems_cache/`) están excluidos en `.gitignore`.
+4. No hay variables de entorno ni claves API: todo funciona en local. Lo que genera la app (`data/library.db`, `data/stems_cache/`, `data/settings.json`, `data/openvino/`, `data/dj_brain.pt`) está excluido en `.gitignore`. Si algún día añades secretos, nunca se guardan en el repositorio.
 
-5. Si analizaste tu biblioteca con una versión anterior, corrige los BPM guardados (no vuelve a analizar el audio):
+5. Si analizaste tu biblioteca con una versión anterior, corrige los BPM guardados sin volver a analizar el audio:
    ```powershell
    python -m src.main refine-bpm
    ```
@@ -204,37 +231,64 @@ DJ/
 
 ## ▶️ Uso y Ejecución
 
-### Interfaz Gráfica (Estudio DJ)
+### Interfaz gráfica (uso normal)
 ```powershell
 python -m src.main gui
 ```
-Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + Stems`, reordenar la playlist (`▲ Subir` / `▼ Bajar`), forzar una estrategia de cruce, elegir los compases de las transiciones, usar `Probar Cruce (~2s)` para escuchar una transición puntual, reproducir el set completo con el waveform interactivo y abrir `Gráficos Red Neuronal`.
+La ventana sigue cuatro pasos y el tutorial del primer inicio los recorre:
 
-### Línea de Comandos (CLI)
+1. **Tu música**: `Elegir carpeta…` y `Analizar y preparar`. La primera vez tarda (unos segundos por canción con GPU, más en CPU); después queda guardado.
+2. **Preparar la mezcla**: revisa el orden (`▲ Subir`, `▼ Bajar`, `Orden automático`), elige el tipo de transición de cada pareja y escúchala con `▶ Escuchar esta transición`.
+3. **Escuchar**: `Crear la mezcla y escuchar` lleva al reproductor; haz clic en la onda para saltar.
+4. **Exportar**: guarda la sesión en `WAV`/`FLAC` o llévala a Rekordbox o Serato.
 
-| Comando | Descripción |
+En **Ajustes** se elige con qué preparar las canciones, la calidad, la duración de las transiciones y si decide la IA; en `Avanzado` están el monitor de redes, el tutorial y el registro técnico.
+
+### Línea de comandos (desarrollo y automatización)
+
+| Comando | Qué hace |
 | :--- | :--- |
-| `python -m src.main scan <carpeta>` | Escanea la carpeta, guarda metadatos en `SQLite` y separa los 4 stems con `htdemucs`. |
-| `python -m src.main scan <carpeta> --skip-stems` | Solo analiza metadatos musicales sin ejecutar Demucs. |
-| `python -m src.main scan <carpeta> --device openvino-gpu` | Separa los stems en la GPU Intel con OpenVINO (la primera vez convierte la red y la guarda en `data/openvino/`). |
-| `python -m src.main status` | Muestra la tabla de pistas indexadas, BPM, Camelot y estado de stems cacheados. |
-| `python -m src.main build-mix <salida.wav>` | Secuencia la playlist, exporta el set maestro en `.wav` o `.flac` e imprime las métricas de cada transición. |
-| `python -m src.main build-mix <salida.wav> --transition-bars 8` | Usa transiciones de 8 compases (`4`, `8`, `16` o `32`; por defecto `16`). |
-| `python -m src.main build-mix <salida.wav> --quality-report calidad.json` | Guarda además las métricas en JSON para comparar versiones del motor. |
-| `python -m src.main set-bpm "All About That Bass" 134` | Vuelve a analizar una pista partiendo del BPM indicado, para corregir errores de proporción 3:2 o 2:1; conserva sus stems. |
-| `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas a partir de su rejilla de beats. |
-| `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir la estrategia a la red, solo si `train-brain` la validó; si no, deciden las reglas. |
-| `python -m src.main train-brain --pairs 40` | Mide 40 pares reales, valida la red con validación cruzada y la guarda (`data/dj_brain.pt` y `data/dj_brain.json`). |
-| `python -m src.main export-rekordbox rekordbox.xml` | Exporta la biblioteca y la playlist ordenada a Rekordbox XML. |
-| `python -m src.main export-serato <carpeta>` | Copia las canciones a `<carpeta>` en el orden del set y etiqueta las copias para Serato; los originales no se modifican. |
-| `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
-| `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 86 pruebas unitarias y de integración (también con `pytest`). |
-| `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
+| `python -m src.main scan <carpeta>` | Analiza la carpeta, guarda los metadatos en `SQLite` y separa los 4 stems. |
+| `python -m src.main scan <carpeta> --skip-stems` | Solo analiza, sin Demucs. |
+| `python -m src.main scan <carpeta> --device openvino-gpu` | Separa en la GPU Intel (la primera vez convierte la red y la guarda en `data/openvino/`). |
+| `python -m src.main status` | Lista las pistas, su BPM, Camelot y si tienen stems. |
+| `python -m src.main build-mix <salida.wav>` | Ordena, exporta la sesión en `.wav` o `.flac` e imprime las métricas de cada transición. |
+| `python -m src.main build-mix <salida.wav> --transition-bars 8` | Transiciones de 8 compases (`4`, `8`, `16` o `32`; por defecto `16`). |
+| `python -m src.main build-mix <salida.wav> --quality-report calidad.json` | Guarda también las métricas en JSON. |
+| `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir a la red si `train-brain` la validó; si no, deciden las reglas. |
+| `python -m src.main set-bpm "All About That Bass" 134` | Vuelve a analizar una pista partiendo de ese BPM (errores 3:2 o 2:1); conserva sus stems. |
+| `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas. |
+| `python -m src.main train-brain --pairs 40` | Mide pares reales, valida la red y la guarda en `data/dj_brain.pt` y `data/dj_brain.json`. |
+| `python -m src.main export-rekordbox rekordbox.xml` | Exporta biblioteca y orden a Rekordbox XML. |
+| `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
+| `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
+| `python -m src.main gui` | Abre la interfaz gráfica. |
+| `python -m pytest` | Ejecuta las 98 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `flake8 src tests` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
+
+---
+
+## 🌐 Despliegue
+
+Es una aplicación de escritorio, así que no se despliega en un servidor. Cada versión estable se publica desde `main` como etiqueta y release de GitHub (por ejemplo `v1.0.0`) con el código fuente; para usarla basta con seguir la sección Instalación y Configuración. No hay variables que definir en ninguna plataforma.
 
 ---
 
 ## 🎛️ Reglas DSP y Estrategias de Mezcla
+
+### Nombres en la interfaz
+
+La interfaz usa nombres sencillos; la CLI y el código, los internos.
+
+| En la interfaz | Interno |
+| :--- | :--- |
+| Intercambio de bajos | `bass_swap` |
+| Relevo por instrumentos | `stem_swap` |
+| Salida a capela | `acapella_out` |
+| Barrido de filtro | `filter_sweep` |
+| Corte con redoble | `drum_roll_cut` |
+| Corta / Media / Larga / Muy larga | `--transition-bars 4` / `8` / `16` / `32` |
+| Gráfica Intel (rápido) | `--device openvino-gpu` |
 
 ### Catálogo de transiciones soportadas
 
@@ -260,9 +314,14 @@ Cada transición se mide sobre el audio antes del limitador y frente a los cuerp
 
 ### DeepDJTransitionNet (`src/dj_brain.py`)
 
-La red se entrena con transiciones reales: `train-brain` renderiza `bass_swap`, `stem_swap`, `acapella_out` y `filter_sweep` en pares de la biblioteca, puntúa cada render con las métricas de calidad y ajusta la cabeza de estrategia. Con validación cruzada se compara la estrategia que elige la red con la que eligen las reglas en pares que no vio; solo si la red gana se marca como validada en `data/dj_brain.json`, y solo entonces `--brain-decides` (o la casilla `La red decide` de la GUI) le deja elegir. Mientras tanto es asesora: su sugerencia aparece en el monitor y en el registro, pero no cambia el audio.
+La red se entrena con transiciones reales: `train-brain` renderiza `bass_swap`, `stem_swap`, `acapella_out` y `filter_sweep` en pares de la biblioteca, puntúa cada render con las métricas de calidad y ajusta la cabeza de estrategia. Con validación cruzada se compara la estrategia que elige la red con la que eligen las reglas en pares que no vio; solo si la red gana se marca como validada en `data/dj_brain.json`, y solo entonces `--brain-decides` (o la casilla `Dejar que la IA elija el tipo de transición` de Ajustes) le deja elegir. Mientras tanto es asesora: su sugerencia aparece en el monitor y en el registro, pero no cambia el audio.
 
-Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y la mejor elección posible 0,497, así que hoy no está validada (ver `roadmap.md`).
+| Entrenamiento | Red | Reglas | Mejor elección posible | Resultado |
+| :--- | :---: | :---: | :---: | :--- |
+| 40 pares | 0,439 | 0,438 | 0,497 | Empate: no validada |
+| 107 pares, con fase por bombos | 0,504 | 0,480 | 0,556 | Gana: validada |
+
+Puntuación media de `TransitionQuality.score` con validación cruzada de 5 particiones (más alto es mejor).
 
 ### Persistencia en SQLite (`src/db.py`)
 
@@ -275,28 +334,26 @@ Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y
 
 ## 🗺️ Roadmap de Funcionalidades
 
-- [x] Módulo 1: ingesta, extracción de BPM, rejilla de beats, frases y tonalidad Camelot (`src/analyzer.py`).
-- [x] Módulo 2: separación por lotes con Demucs `htdemucs`, caché por hash y normalización conjunta (`src/separator.py`).
-- [x] Módulo 3: secuenciación óptima por grafo Camelot, BPM *half/double-time* y curva de energía (`src/sequencer.py`).
-- [x] Módulo 4: motor DJ en streaming con 5 estrategias, Hot Cues, rampa de tempo y limitador transparente (`src/mixer.py`).
-- [x] Módulo 5: interfaz CLI y exportación maestra `.wav`/`.flac` (`src/main.py`).
-- [x] Interfaz gráfica de estudio con portadas, waveform interactivo, reproductor `sounddevice`, preview rápido y monitor de red neuronal (`src/gui.py`, `src/player.py`, `src/nn_monitor.py`).
-- [x] Reglas únicas para elegir transiciones en CLI y GUI, con la red neuronal como sugerencia.
+- [x] Ingesta, BPM, rejilla de beats, frases y tonalidad Camelot (`src/analyzer.py`).
+- [x] Separación por lotes con `htdemucs`, caché por hash y normalización conjunta (`src/separator.py`).
+- [x] Orden óptimo por grafo Camelot, BPM *half/double-time* y curva de energía (`src/sequencer.py`).
+- [x] Motor de mezcla en streaming con 5 estrategias, cues, rampa de tempo y limitador (`src/mixer.py`).
+- [x] CLI y exportación `.wav`/`.flac` (`src/main.py`).
+- [x] Reglas únicas para elegir transiciones en CLI y GUI.
 - [x] Transiciones configurables (16 compases por defecto) y corte seco cuando el tempo no se puede cuadrar.
-- [x] BPM exacto a partir de la rejilla de beats y comando `refine-bpm`.
-- [x] Métricas objetivas de calidad por transición e informe JSON.
-- [x] Beatmatching corregido con el audio (deriva y fase medidas en la ventana) y time-stretch sin deriva.
-- [x] `drum_roll_cut` con loop de batería de 4 compases y redoble, como describe la guía original.
-- [x] Entrenamiento de `DeepDJTransitionNet` con transiciones reales y validación antes de dejarla decidir.
-- [ ] Que la red supere a las reglas en validación cruzada (hoy empata: 0,439 frente a 0,438).
-- [x] Fase alineada por bombos en pares con ritmos muy distintos (de 176 a 24 ms en el peor caso medido).
-- [x] Corrección manual de BPM con `set-bpm` (errores de proporción 3:2 o 2:1).
-- [x] Separación de stems acelerada en GPU Intel con OpenVINO.
-- [ ] Separación en la NPU Intel AI Boost (hoy compila pero devuelve stems con ~34 % de error y no es más rápida que la CPU).
-- [ ] Detectar automáticamente esos errores de BPM durante el análisis.
-- [x] Exportación de cues y playlist a Rekordbox XML.
-- [x] Capturas de pantalla en `docs/capturas/`.
-- [x] Exportación a Serato en copias etiquetadas, sin modificar los originales.
+- [x] BPM exacto desde la rejilla de beats (`refine-bpm`) y corrección manual (`set-bpm`).
+- [x] Métricas objetivas por transición e informe JSON.
+- [x] Beatmatching medido sobre el audio y fase alineada por bombos (de 176 a 24 ms en el peor par medido).
+- [x] `drum_roll_cut` con loop de batería de 4 compases y redoble.
+- [x] `DeepDJTransitionNet` entrenada con transiciones reales y validada (0,504 frente a 0,480 de las reglas).
+- [x] Separación acelerada en GPU Intel con OpenVINO.
+- [x] Exportación a Rekordbox XML y a Serato en copias etiquetadas.
+- [x] Interfaz guiada en cuatro pasos, pestaña de Ajustes, tutorial del primer inicio y renderizado nítido con escalado de pantalla.
+- [ ] Detectar automáticamente los errores de BPM 3:2 y 2:1 durante el análisis.
+- [ ] Repetir el entrenamiento de la red con otras bibliotecas y valoraciones de oído.
+- [ ] Separación en la NPU Intel AI Boost (hoy compila, pero devuelve stems con ~34 % de error y no es más rápida que la CPU).
+- [ ] Comprobar las copias exportadas abriéndolas en Serato DJ.
+- [ ] Instalador o ejecutable para no depender de Python.
 
 ---
 
@@ -304,7 +361,31 @@ Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 110 |
+| Johan Rodríguez | 141 |
+
+---
+
+## 📚 Fuentes
+
+<details>
+<summary>Referencias técnicas usadas en el proyecto</summary>
+
+* Rouard, Massa y Défossez, *Hybrid Transformers for Music Source Separation* (2022): el modelo `htdemucs`. [arXiv:2211.08553](https://arxiv.org/abs/2211.08553) y [facebookresearch/demucs](https://github.com/facebookresearch/demucs).
+* McFee et al., *librosa: Audio and Music Signal Analysis in Python* (2015): beat tracking, onsets y cromagramas. [librosa.org](https://librosa.org/).
+* Krumhansl y Kessler, perfiles tonales (1982), y el algoritmo de Krumhansl-Schmuckler para estimar la tonalidad.
+* Rueda de Camelot (Mixed In Key) para la compatibilidad armónica entre tonalidades.
+* [Rubber Band Library](https://breakfastquay.com/rubberband/) a través de [Spotify Pedalboard](https://github.com/spotify/pedalboard) para el *time-stretch*.
+* [serato-tags](https://github.com/Holzhaus/serato-tags): documentación del formato de las etiquetas `Serato Markers2` y `Serato BeatGrid` (la implementación de `src/serato.py` es propia).
+* Formato de importación `rekordbox xml` de AlphaTheta (Pioneer DJ).
+* [OpenVINO](https://docs.openvino.ai/) para ejecutar la red en la GPU Intel.
+
+</details>
+
+---
+
+## 📄 Licencia
+
+Este proyecto se distribuye bajo la licencia MIT; consulta el archivo [LICENSE](LICENSE).
 
 ---
 
