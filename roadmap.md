@@ -29,7 +29,7 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 | `The Living Tombstone - Five Nights at Freddy's` → `LA OBSESIÓN - Mameleee` | 3 ms | 3 ms |
 | `Jay Wheeler - Fuga` → `Bad Bunny - EoO` | 2 ms | 14 ms |
 
-**Queda.** `Meghan Trainor - All About That Bass` → `Arcangel - Yoshi` sigue en ~225 ms, pero no por la fase: el analizador guardó la primera a 89,6 BPM y la canción va a ~134 (proporción 3:2), así que ningún estiramiento pequeño la cuadra. Hace falta detectar en el análisis los errores de BPM de proporción 3:2 y 2:1, o permitir corregir el BPM a mano.
+**Queda.** `Meghan Trainor - All About That Bass` → `Arcangel - Yoshi` sigue en ~225 ms, pero no por la fase: el analizador guardó la primera a 89,6 BPM y la canción va a ~134 (proporción 3:2), así que ningún estiramiento pequeño la cuadra. Se añadió `set-bpm <pista> <bpm>`, que vuelve a analizar la pista dando a librosa ese tempo como punto de partida: con 134 encuentra 134,07 BPM y una rejilla de 416 beats (antes 276). Queda detectar estos errores automáticamente durante el análisis.
 
 ## 2. `drum_roll_cut` con loop de batería — hecho
 
@@ -56,3 +56,5 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 - Exportación a Rekordbox XML — hecho (`export-rekordbox`): BPM, rejilla, tonalidad, cuatro Hot Cues y la playlist ordenada.
 - Exportación a Serato — hecho (`export-serato <carpeta>`). Serato no importa XML: guarda cues y rejillas en etiquetas binarias dentro de cada archivo. Para no tocar la biblioteca, se copian las canciones a una carpeta nueva, numeradas en el orden del set, y solo se etiquetan las copias (`Serato Markers2` y `Serato BeatGrid`, formato documentado por el proyecto `serato-tags`). Falta comprobarlo abriendo las copias en Serato DJ.
 - Capturas de pantalla en `docs/capturas/` — hecho, con una biblioteca sintética.
+- Aceleración de Demucs en hardware Intel — hecho para la GPU (`openvino-gpu`): la red corre en OpenVINO y el STFT/ISTFT, que usan números complejos, en la CPU. Medido en un Core Ultra 9 285H con 40 s de audio: 31,6 s en CPU con PyTorch, 2,4 s en la Arc 140T, con stems equivalentes (SNR 43-56 dB).
+- NPU (Intel AI Boost) — descartada por ahora. Con el mismo modelo partido compila en ~3,5 minutos, tarda 1,8 s por segmento (igual que la CPU) y devuelve stems con un ~34 % de error relativo, probablemente por la precisión fp16 de alguna capa. Solo merece la pena si una versión futura del compilador de la NPU lo resuelve y además es más rápida.
