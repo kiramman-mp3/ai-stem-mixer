@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -16,7 +17,7 @@ from src.config import (
     DEFAULT_TRANSITION_BARS,
 )
 from src.db import DatabaseManager
-from src.mixer import StemMixer
+from src.mixer import MixRenderResult, StemMixer
 from src.separator import StemSeparator, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer
 
@@ -89,6 +90,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Compases de las transiciones largas (por defecto "
             f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura 2."
         ),
+    )
+    mix_cmd.add_argument(
+        "--quality-report",
+        type=Path,
+        default=None,
+        help="Guarda en este JSON las métricas de calidad de cada transición.",
     )
 
     subparsers.add_parser(
@@ -184,7 +191,58 @@ def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
         f"[build-mix] Set exportado en {result.output_path} "
         f"({result.duration_sec:.2f}s @ {result.sample_rate} Hz)"
     )
+    print_quality_summary(result)
+    if args.quality_report is not None:
+        write_quality_report(result, args.quality_report)
+        print(f"[calidad] Informe guardado en {args.quality_report}")
     return 0
+
+
+def print_quality_summary(result: MixRenderResult) -> None:
+    """Imprime una línea de métricas por transición y los avisos encontrados."""
+    measured = [d for d in result.transitions if d.quality is not None]
+    if not measured:
+        return
+    print("[calidad] Pico pre-limitador | salto vol. | graves extra | desfase beats")
+    for dec in measured:
+        q = dec.quality
+        assert q is not None
+        offset = "-" if q.beat_offset_ms is None else f"{q.beat_offset_ms:.0f} ms"
+        mark = "OK " if q.ok else "!! "
+        print(
+            f"  {mark}{dec.from_track} -> {dec.to_track} [{dec.strategy.value}, "
+            f"{dec.transition_bars} compases]: {q.peak_dbfs:+.1f} dBFS | "
+            f"{q.loudness_jump_db:.1f} dB | {q.bass_excess_db:+.1f} dB | {offset}"
+        )
+    warnings = result.quality_warnings
+    if warnings:
+        print(f"[calidad] {len(warnings)} aviso(s):")
+        for w in warnings:
+            print(f"  - {w}")
+    else:
+        print("[calidad] Sin avisos.")
+
+
+def write_quality_report(result: MixRenderResult, path: Path) -> None:
+    """Guarda las métricas del render en JSON para comparar versiones del motor."""
+    report = {
+        "output": str(result.output_path),
+        "duration_sec": result.duration_sec,
+        "master_peak_dbfs": result.master_peak_dbfs,
+        "transitions": [
+            {
+                "from": d.from_track,
+                "to": d.to_track,
+                "strategy": d.strategy.value,
+                "transition_bars": d.transition_bars,
+                "stretch_rate": d.stretch_rate,
+                "quality": None if d.quality is None else d.quality.as_dict(),
+            }
+            for d in result.transitions
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
 def handle_status(db: DatabaseManager) -> int:
