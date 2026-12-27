@@ -126,19 +126,29 @@ def onset_envelope(audio: np.ndarray, sample_rate: int, hop_ms: float = 1.0) -> 
     return flux - flux.mean()
 
 
+def kick_envelope(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Envolvente de ataques de los graves de la batería (bombo, `< BASS_CUTOFF_HZ`).
+
+    Es la referencia de fase: hi-hats y cajas siguen patrones distintos en cada
+    género (dembow, trap, house), así que correlacionar todos los ataques puede
+    alinear un contratiempo con un tiempo; los bombos marcan el pulso que se oye.
+    """
+    return onset_envelope(low_band(audio, sample_rate), sample_rate)
+
+
 def beat_offset_ms(
     drums_a: np.ndarray,
     drums_b: np.ndarray,
     sample_rate: int,
     bpm: float,
 ) -> float | None:
-    """Desfase en ms entre los golpes de A y B (0 = perfectamente alineados).
+    """Desfase en ms entre los bombos de A y B (0 = perfectamente alineados).
 
     Busca el retardo de máxima correlación dentro de ±medio beat, que es el
     mayor desfase distinguible de un golpe en el beat siguiente.
     """
-    env_a = onset_envelope(drums_a, sample_rate)
-    env_b = onset_envelope(drums_b, sample_rate)
+    env_a = kick_envelope(drums_a, sample_rate)
+    env_b = kick_envelope(drums_b, sample_rate)
     n = min(env_a.size, env_b.size)
     if n < 8 or not np.any(env_a[:n]) or not np.any(env_b[:n]):
         return None

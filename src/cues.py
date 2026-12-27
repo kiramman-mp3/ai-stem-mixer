@@ -6,7 +6,7 @@ import numpy as np
 
 from src.db import TrackMetadata
 from src.dsp import stem_rms
-from src.quality import onset_envelope, onset_hop
+from src.quality import kick_envelope, onset_hop
 
 
 def refine_beatmatch(
@@ -24,7 +24,7 @@ def refine_beatmatch(
     `drums_a` es la batería de A en la ventana de cruce; `drums_b`, la batería
     completa de B sin estirar, y `b_entry`, la entrada estimada en B. Prueba
     factores de tiempo en `rate ± max_rate_dev` y desfases de hasta medio beat,
-    y se queda con la pareja que maximiza la correlación de ataques en toda la
+    y se queda con la pareja que maximiza la correlación de bombos en toda la
     ventana. Así se corrige la deriva (un BPM con un 0,3 % de error desfasa
     decenas de ms en 16 compases) y la fase a la vez.
 
@@ -34,7 +34,7 @@ def refine_beatmatch(
     ataques suficientes devuelve la entrada y el factor originales.
     """
     hop = onset_hop(sample_rate)
-    env_a = onset_envelope(drums_a, sample_rate)
+    env_a = kick_envelope(drums_a, sample_rate)
     n_a = env_a.size
     if n_a < 64 or not np.any(env_a):
         return b_entry, rate
@@ -44,7 +44,7 @@ def refine_beatmatch(
     pad = int(half_beat * max_rate) + 2
     src_start = max(0, b_entry - pad * hop)
     src_end = min(drums_b.shape[1], b_entry + int((n_a + half_beat) * max_rate * hop) + pad * hop)
-    env_b = onset_envelope(drums_b[:, src_start:src_end], sample_rate)
+    env_b = kick_envelope(drums_b[:, src_start:src_end], sample_rate)
     if env_b.size < n_a // 2 or not np.any(env_b):
         return b_entry, rate
 
