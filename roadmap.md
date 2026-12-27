@@ -39,7 +39,7 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 
 **Resultado.** `build_drum_loop` (`src/transitions.py`) repite el primer compás de la batería de A y cierra con un redoble (dos negras y cuatro corcheas), con fundidos de 128 muestras en cada empalme. Melodía, voz y bajo de A se cortan en el primer beat con una cola de eco. Dos renders reales sin avisos de calidad.
 
-## 3. Entrenar `DeepDJTransitionNet` con datos reales — hecho, sin validar
+## 3. Entrenar `DeepDJTransitionNet` con datos reales — hecho y validado
 
 **Por qué.** La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que eligen las transiciones, así que solo puede imitarlas y por eso es asesora.
 
@@ -49,7 +49,9 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 
 **Resultado.** `train-brain` (`src/brain_training.py`) renderiza las cuatro estrategias largas en cada par, las puntúa con `TransitionQuality.score` y ajusta la cabeza de estrategia de la red. Con 40 pares de la biblioteca y validación cruzada de 5 particiones, la red obtiene 0,439 de puntuación media, las reglas 0,438 y el máximo posible (elegir siempre la mejor) 0,497. La red no gana con margen, así que queda marcada como no validada y `--brain-decides` sigue dejando decidir a las reglas.
 
-**Queda.** Hay margen (0,06 entre reglas y máximo), pero 40 pares no bastan para aprenderlo. Siguientes pasos: más pares (`--pairs 120`), valoraciones propias además de las métricas, y arreglar antes los pares con desfase de fase del punto 1, que puntúan casi 0 con cualquier estrategia y solo añaden ruido.
+**Segundo intento.** Tras alinear la fase por bombos (punto 1) y corregir el BPM de una pista con `set-bpm`, se repitió con 107 pares: la red obtiene 0,504, las reglas 0,480 y el máximo posible 0,556. La red gana en pares que no vio, así que queda validada y `--brain-decides` (o la casilla de Ajustes) ya le deja elegir.
+
+**Queda.** La ventaja es pequeña (0,024) y está medida con una sola biblioteca. Conviene repetir el entrenamiento con otras bibliotecas y añadir valoraciones de oído además de las métricas.
 
 ## 4. Otros
 
