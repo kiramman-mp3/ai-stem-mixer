@@ -150,6 +150,36 @@ def normalize_bpm(bpm: float, min_bpm: float = MIN_BPM, max_bpm: float = MAX_BPM
     return round(adjusted, 2)
 
 
+def refine_bpm_from_beats(beat_times: list[float] | np.ndarray) -> float | None:
+    """Calcula el tempo exacto ajustando una recta a la rejilla de beats.
+
+    `librosa.beat.beat_track` devuelve el tempo en pasos discretos (por ejemplo
+    95.70 o 99.38 a 22050 Hz), con errores de hasta un 2%. En una transición de
+    16 compases ese error desfasa las baterías cientos de milisegundos. Los beats
+    individuales sí siguen el tempo real, así que se numera cada beat (tolerando
+    beats perdidos) y se ajusta tiempo = t0 + índice * periodo por mínimos cuadrados.
+    Devuelve None si no hay beats suficientes.
+    """
+    beats = np.asarray(beat_times, dtype=np.float64)
+    if beats.size < 8:
+        return None
+    ibi = np.diff(beats)
+    median = float(np.median(ibi))
+    if median <= 0.0:
+        return None
+    steady = ibi[np.abs(ibi - median) < 0.15 * median]
+    if steady.size < 4:
+        return None
+    period = float(steady.mean())
+    for _ in range(2):
+        index = np.round((beats - beats[0]) / period)
+        slope, _intercept = np.polyfit(index, beats, 1)
+        if slope <= 0.0:
+            return None
+        period = float(slope)
+    return 60.0 / period
+
+
 def compute_downbeats(beat_grid: list[float], beats_per_bar: int = BEATS_PER_BAR) -> list[float]:
     """Extrae los timestamps de inicio de compás a partir de la rejilla de beats."""
     if not beat_grid:
@@ -328,10 +358,10 @@ class AudioAnalyzer:
             raise ValueError(f"El archivo de audio está vacío o corrupto: {path}")
 
         tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr, trim=False)
-        raw_bpm = float(np.atleast_1d(tempo)[0])
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+        raw_bpm = refine_bpm_from_beats(beat_times) or float(np.atleast_1d(tempo)[0])
         bpm = normalize_bpm(raw_bpm)
 
-        beat_times = librosa.frames_to_time(beat_frames, sr=sr)
         beat_grid = [round(float(t), 4) for t in beat_times]
         downbeat_grid = compute_downbeats(beat_grid)
 

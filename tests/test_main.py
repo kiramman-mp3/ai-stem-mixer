@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import tempfile
@@ -161,6 +162,21 @@ class TestCLI(unittest.TestCase):
 
             with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
                 main(["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "5"])
+
+    def test_refine_bpm_updates_quantized_tempo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            track = db.list_tracks()[0]
+            grid = [round(i * 60.0 / 101.0, 4) for i in range(200)]
+            db.upsert_track(dataclasses.replace(track, bpm=99.38, beat_grid=grid))
+
+            with redirect_stdout(io.StringIO()):
+                rc = main(["--db", str(db_path), "refine-bpm"])
+            self.assertEqual(rc, 0)
+            self.assertAlmostEqual(DatabaseManager(db_path).list_tracks()[0].bpm, 101.0, delta=0.02)
 
 
 if __name__ == "__main__":
