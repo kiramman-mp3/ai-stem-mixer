@@ -381,43 +381,6 @@ def compute_vocal_ducking_envelope(
     return (1.0 - depth * norm_env).astype(np.float32)
 
 
-def synthesize_noise_sweep(
-    length: int,
-    sample_rate: int,
-    rising: bool = True,
-    level: float = 0.04,
-) -> np.ndarray:
-    """Sintetiza un riser o downlifter sutil de ruido filtrado para pegar el drop."""
-    if length <= 16:
-        return np.zeros((2, max(0, length)), dtype=np.float32)
-
-    rng = np.random.default_rng(1234)
-    white = rng.normal(0.0, 1.0, size=(2, length)).astype(np.float32)
-    if rising:
-        filtered = apply_progressive_highpass(
-            white, sample_rate, start_cutoff_hz=300.0, end_cutoff_hz=4500.0, num_slices=8
-        )
-        env = np.linspace(0.0, level, length, dtype=np.float32) ** 1.8
-    else:
-        filtered = apply_progressive_lowpass(
-            white, sample_rate, start_cutoff_hz=5000.0, end_cutoff_hz=250.0, num_slices=8
-        )
-        env = np.linspace(level, 0.0, length, dtype=np.float32) ** 1.5
-    return (filtered * env).astype(np.float32)
-
-
-def compute_loudness_gain(stems: dict[str, np.ndarray], target_rms: float = 0.12) -> float:
-    """Calcula ganancia de nivelación controlada sobre el cuerpo activo de la pista."""
-    full = stems["vocals"] + stems["drums"] + stems["bass"] + stems["other"]
-    total = full.shape[1]
-    mid_slice = full[:, int(total * 0.2):int(total * 0.8)] if total > 100 else full
-    rms = stem_rms(mid_slice)
-    if rms <= 1e-6:
-        return 1.0
-    gain = target_rms / rms
-    return float(np.clip(gain, 0.65, 1.25))
-
-
 def fit_stem_gains(
     stems: dict[str, np.ndarray],
     original: np.ndarray,
@@ -593,36 +556,6 @@ def find_highlight_cue_out(
     )
 
 
-def apply_vocal_reverb_echo(
-    audio: np.ndarray,
-    sample_rate: int,
-    bpm: float = 120.0,
-) -> np.ndarray:
-    """Aplica eco rítmico (3/4 de tiempo sincronizado al BPM) y reverb espacial."""
-    stereo = _ensure_stereo(audio)
-    if stereo.shape[1] == 0:
-        return stereo
-
-    delay_sec = float(np.clip(0.75 * (60.0 / max(bpm, 60.0)), 0.15, 0.75))
-    try:
-        from pedalboard import Delay, HighpassFilter, Pedalboard, Reverb
-
-        board = Pedalboard(
-            [
-                HighpassFilter(cutoff_frequency_hz=260.0),
-                Delay(delay_seconds=delay_sec, feedback=0.25, mix=0.18),
-                Reverb(room_size=0.42, damping=0.60, wet_level=0.18, dry_level=0.95),
-            ]
-        )
-        return _ensure_stereo(board(stereo, sample_rate))
-    except ImportError:
-        out = stereo.copy()
-        delay_samples = int(delay_sec * sample_rate)
-        if 0 < delay_samples < stereo.shape[1]:
-            out[:, delay_samples:] += 0.25 * stereo[:, :-delay_samples]
-        return out
-
-
 def soft_limit_master(
     audio: np.ndarray,
     sample_rate: int,
@@ -701,46 +634,6 @@ def find_first_active_beat_sample(
         if stem_rms(mix[:, idx:idx + hop]) > 0.025:
             return idx
     return 0
-
-
-def _build_stutter_riser(drums_chunk: np.ndarray, bar_samples: int) -> np.ndarray:
-    """Genera un build-up DJ de batería (1 compás -> 1/2 -> 1/4 -> 1/8) antes del drop."""
-    total = drums_chunk.shape[1]
-    beat = max(1, bar_samples // 4)
-    out = np.zeros_like(drums_chunk)
-    half = total // 2
-    out[:, :half] = drums_chunk[:, :half]
-
-    cursor = half
-    for div in (1, 2, 2, 4, 4, 4, 4):
-        step_len = max(1, beat // div)
-        src_slice = drums_chunk[:, half:min(total, half + step_len)]
-        if src_slice.shape[1] == 0:
-            break
-        end = min(total, cursor + step_len)
-        take = end - cursor
-        out[:, cursor:end] = src_slice[:, :take]
-        cursor = end
-        if cursor >= total:
-            break
-    if cursor < total:
-        out[:, cursor:] = drums_chunk[:, cursor:]
-    return out
-
-
-def evaluate_mix_reward(
-    bass_a_env: np.ndarray,
-    bass_b_env: np.ndarray,
-    vox_a_env: np.ndarray,
-    vox_b_env: np.ndarray,
-    drums_out: np.ndarray,
-) -> float:
-    """Función de recompensa (Sección 4): penaliza choque bajo/voz, premia batería."""
-    bass_overlap = float(np.mean(np.minimum(bass_a_env, bass_b_env)))
-    vox_overlap = float(np.mean(np.minimum(vox_a_env, vox_b_env)))
-    drum_continuity = min(1.0, stem_rms(drums_out) * 4.0)
-    score = 1.0 - (0.5 * bass_overlap + 0.4 * vox_overlap) + 0.2 * drum_continuity
-    return round(float(np.clip(score, 0.0, 1.0)), 4)
 
 
 def _echo_wet(
