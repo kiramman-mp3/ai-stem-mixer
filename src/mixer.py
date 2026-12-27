@@ -139,6 +139,51 @@ class MixRenderResult:
         return out
 
 
+LONG_STRATEGIES: tuple[TransitionStrategy, ...] = (
+    TransitionStrategy.BASS_SWAP,
+    TransitionStrategy.STEM_SWAP,
+    TransitionStrategy.ACAPELLA_OUT,
+    TransitionStrategy.FILTER_SWEEP,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PairAnalysis:
+    """Lo que se sabe de un par A -> B antes de elegir estrategia."""
+
+    bar_samples: int
+    long_bars: int
+    cue_out_a: int
+    cue_in_b: int
+    can_beatmatch: bool
+    rule_strategy: TransitionStrategy
+    harmonic_ok: bool
+    # (energía de stems de A, de B, vector de contexto) para DeepDJTransitionNet
+    brain_features: tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+@dataclass(frozen=True, slots=True)
+class PairWindows:
+    """Ventanas de stems de A y B listas para renderizar el cruce."""
+
+    trans_bars: int
+    outro_start_idx: int
+    b_entry: int
+    b_src_samples: int
+    stretch_rate: float
+    win_a: dict[str, np.ndarray]
+    win_b: dict[str, np.ndarray]
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyEvaluation:
+    """Calidad medida de cada estrategia larga en un mismo par de canciones."""
+
+    rule_strategy: TransitionStrategy
+    qualities: dict[TransitionStrategy, TransitionQuality]
+    brain_features: tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
 class StemMixer:
     """Motor de renderizado que ensambla la playlist usando stems cacheados."""
 
@@ -147,7 +192,13 @@ class StemMixer:
         db: DatabaseManager,
         brain: Any | None = None,
         transition_bars: int = DEFAULT_TRANSITION_BARS,
+        brain_decides: bool = False,
     ) -> None:
+        """`brain_decides=True` deja elegir a la red, solo si superó la validación real.
+
+        Con una red sin validar (`brain.validated` falso) se ignora y deciden las
+        reglas, para no volver a una red que solo imita reglas con datos sintéticos.
+        """
         if transition_bars not in ALLOWED_TRANSITION_BARS:
             raise ValueError(
                 f"transition_bars debe ser uno de {ALLOWED_TRANSITION_BARS}, "
@@ -156,6 +207,13 @@ class StemMixer:
         self.db = db
         self.brain = brain
         self.transition_bars = transition_bars
+        self.brain_decides = bool(
+            brain_decides and brain is not None and getattr(brain, "validated", False)
+        )
+        if brain_decides and not self.brain_decides:
+            logger.warning(
+                "La red no superó la validación con transiciones reales; deciden las reglas."
+            )
 
     @staticmethod
     def _load_stems_from_cache(record: StemCacheRecord) -> tuple[dict[str, np.ndarray], int]:
@@ -278,32 +336,59 @@ class StemMixer:
             stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
         return stems, body_audio, sr
 
-    def _brain_suggestion(
+    def _analyze_pair(
         self,
-        track_a: TrackMetadata,
-        track_b: TrackMetadata,
+        step_a: SequencedStep,
+        stems_a: dict[str, np.ndarray],
         step_b: SequencedStep,
-        probe_a: dict[str, np.ndarray],
-        probe_b: dict[str, np.ndarray],
-        vox_a_rms: float,
-        vox_b_rms: float,
-        full_a_rms: float,
-        full_b_rms: float,
+        stems_b: dict[str, np.ndarray],
+        master_sr: int,
+        prev_offset: int,
         prev_strategy: TransitionStrategy | None,
-    ) -> str | None:
-        """Pide a la red su sugerencia; devuelve None si no hay red o no está entrenada."""
-        if self.brain is None:
-            return None
+    ) -> PairAnalysis:
+        """Busca los Hot Cues del par, mide sus stems y aplica las reglas."""
+        track_a = step_a.track
+        track_b = step_b.track
+        bar_sec = (60.0 / max(track_a.bpm, 1.0)) * BEATS_PER_BAR
+        bar_samples = max(1, int(bar_sec * master_sr))
+        a_len = stems_a["drums"].shape[1]
+        b_len = stems_b["drums"].shape[1]
+
+        long_bars = fit_transition_bars(
+            self.transition_bars, bar_samples, a_len - prev_offset, b_len
+        )
+        cue_out_a = find_highlight_cue_out(
+            stems_a, master_sr, track_a, prev_offset, bar_samples * long_bars
+        )
+        cue_in_b = find_highlight_cue_in(stems_b, master_sr, track_b)
+
+        probe_a = self._slice_stems(stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8))
+        probe_b = self._slice_stems(stems_b, cue_in_b, min(b_len, cue_in_b + bar_samples * 8))
+        full_a_rms = max(1e-6, stem_rms(self._sum_stems(probe_a)))
+        full_b_rms = max(1e-6, stem_rms(self._sum_stems(probe_b)))
+        vox_a_rms = stem_rms(probe_a["vocals"])
+        vox_b_rms = stem_rms(probe_b["vocals"])
+
+        can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE)
+        rule_strategy = choose_transition_strategy(
+            track_a,
+            track_b,
+            step_b.incoming_edge,
+            vocals_a_rms=vox_a_rms,
+            full_a_rms=full_a_rms,
+            vocals_b_rms=vox_b_rms,
+            full_b_rms=full_b_rms,
+            prev_strategy=prev_strategy,
+        )
+
         from src.dj_brain import build_context_vector, extract_stem_energy_matrix
 
         edge = step_b.incoming_edge
-        ctx_vec = build_context_vector(
+        context = build_context_vector(
             bpm_a=track_a.bpm,
             bpm_b=track_b.bpm,
             beatmatch_rate=compute_beatmatch_rate(track_a.bpm, track_b.bpm),
-            can_beatmatch=is_beatmatchable(
-                track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE
-            ),
+            can_beatmatch=can_beatmatch,
             camelot_dist=0.0 if edge is None else edge.camelot_distance,
             harmonic_ok=True if edge is None else edge.harmonic_compatible,
             energy_a=compute_energy_level(track_a.rms_energy),
@@ -317,16 +402,153 @@ class StemMixer:
             rms_ratio_b_to_a=track_b.rms_energy / max(track_a.rms_energy, 1e-6),
             prev_strategy=None if prev_strategy is None else prev_strategy.value,
         )
-        try:
-            pred = self.brain.predict(
+        return PairAnalysis(
+            bar_samples=bar_samples,
+            long_bars=long_bars,
+            cue_out_a=cue_out_a,
+            cue_in_b=cue_in_b,
+            can_beatmatch=can_beatmatch,
+            rule_strategy=rule_strategy,
+            harmonic_ok=True if edge is None else edge.harmonic_compatible,
+            brain_features=(
                 extract_stem_energy_matrix(probe_a),
                 extract_stem_energy_matrix(probe_b),
-                ctx_vec,
-            )
-        except Exception as exc:  # la sugerencia nunca debe romper un render
+                context,
+            ),
+        )
+
+    def _brain_prediction(self, analysis: PairAnalysis) -> Any | None:
+        """Pide a la red su predicción; None si no hay red, no está entrenada o falla."""
+        if self.brain is None:
+            return None
+        try:
+            return self.brain.predict(*analysis.brain_features)
+        except Exception as exc:  # la red nunca debe romper un render
             logger.warning("DeepDJTransitionNet no pudo sugerir estrategia: %s", exc)
             return None
-        return None if pred is None else pred.strategy_name
+
+    def _choose_strategy(
+        self,
+        step_a: SequencedStep,
+        step_b: SequencedStep,
+        analysis: PairAnalysis,
+        strategy_override: TransitionStrategy | None,
+        brain_choice: str | None,
+    ) -> TransitionStrategy:
+        """Corte si el tempo no encaja; si no, override, red validada o reglas."""
+        if not analysis.can_beatmatch:
+            if strategy_override not in (None, TransitionStrategy.DRUM_ROLL_CUT):
+                logger.warning(
+                    "%s -> %s: el tempo difiere más de un %.0f%%; se ignora '%s' y se usa "
+                    "drum_roll_cut para no solapar pistas desfasadas.",
+                    step_a.track.file_name,
+                    step_b.track.file_name,
+                    BEATMATCH_TOLERANCE * 100,
+                    strategy_override.value,
+                )
+            return TransitionStrategy.DRUM_ROLL_CUT
+        if strategy_override is not None:
+            return strategy_override
+        if self.brain_decides and brain_choice is not None:
+            choice = TransitionStrategy(brain_choice)
+            if choice != TransitionStrategy.DRUM_ROLL_CUT:
+                return choice
+        return analysis.rule_strategy
+
+    def _prepare_windows(
+        self,
+        step_a: SequencedStep,
+        step_b: SequencedStep,
+        stems_a: dict[str, np.ndarray],
+        stems_b: dict[str, np.ndarray],
+        master_sr: int,
+        prev_offset: int,
+        analysis: PairAnalysis,
+        is_cut: bool,
+    ) -> PairWindows:
+        """Recorta la ventana de A y prepara la de B con tempo y fase ajustados."""
+        a_len = stems_a["drums"].shape[1]
+        b_len = stems_b["drums"].shape[1]
+        trans_bars = DRUM_ROLL_CUT_BARS if is_cut else analysis.long_bars
+        trans_samples = analysis.bar_samples * trans_bars
+        outro_start_idx = max(prev_offset, min(analysis.cue_out_a, a_len - trans_samples))
+        win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
+
+        stretch_rate = 1.0
+        b_entry = analysis.cue_in_b
+        if not is_cut:
+            # Tempo y fase finos medidos sobre las baterías reales de la ventana.
+            b_entry, stretch_rate = refine_beatmatch(
+                win_a["drums"],
+                stems_b["drums"],
+                analysis.cue_in_b,
+                compute_beatmatch_rate(step_a.track.bpm, step_b.track.bpm),
+                master_sr,
+                step_a.track.bpm,
+            )
+
+        b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
+        b_entry = max(0, min(b_entry, b_len - b_src_samples))
+        win_b = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+        if abs(stretch_rate - 1.0) >= 1e-4:
+            stretched = {
+                name: time_stretch_stem(audio, master_sr, stretch_rate)
+                for name, audio in win_b.items()
+            }
+            min_b_len = min(trans_samples, *(x.shape[1] for x in stretched.values()))
+            win_b = {k: v[:, :min_b_len] for k, v in stretched.items()}
+        return PairWindows(
+            trans_bars=trans_bars,
+            outro_start_idx=outro_start_idx,
+            b_entry=b_entry,
+            b_src_samples=b_src_samples,
+            stretch_rate=stretch_rate,
+            win_a=win_a,
+            win_b=win_b,
+        )
+
+    def _render_and_measure(
+        self,
+        strategy: TransitionStrategy,
+        windows: PairWindows,
+        analysis: PairAnalysis,
+        body_a: np.ndarray,
+        body_b: np.ndarray,
+        master_sr: int,
+        bpm_a: float,
+    ) -> tuple[np.ndarray, int, TransitionQuality]:
+        """Renderiza la ventana con `strategy` y mide su calidad frente a los cuerpos."""
+        b_len = body_b.shape[1]
+        transition_audio = render_transition_window(
+            windows.win_a,
+            windows.win_b,
+            master_sr,
+            strategy,
+            analysis.bar_samples,
+            harmonic_compatible=analysis.harmonic_ok,
+            bpm_a=bpm_a,
+            transition_bars=windows.trans_bars,
+        )
+        is_cut = strategy == TransitionStrategy.DRUM_ROLL_CUT
+        extra_b = min(windows.b_src_samples, b_len - windows.b_entry) if is_cut else (
+            windows.b_src_samples
+        )
+        next_offset = min(b_len, windows.b_entry + extra_b)
+
+        context = analysis.bar_samples * 4
+        overlap = min(windows.win_a["drums"].shape[1], windows.win_b["drums"].shape[1])
+        has_drums = not is_cut and overlap > 0
+        start = windows.outro_start_idx
+        quality = measure_transition(
+            transition_audio,
+            body_a[:, max(0, start - context):start],
+            body_b[:, next_offset:next_offset + context],
+            master_sr,
+            drums_a=windows.win_a["drums"][:, :overlap] if has_drums else None,
+            drums_b=windows.win_b["drums"][:, :overlap] if has_drums else None,
+            bpm=bpm_a,
+        )
+        return transition_audio, next_offset, quality
 
     def _compute_pair_transition(
         self,
@@ -342,144 +564,25 @@ class StemMixer:
         strategy_override: TransitionStrategy | None = None,
     ) -> tuple[int, np.ndarray, np.ndarray, int, TransitionDecision]:
         """Calcula cruce, rampa de tempo post-transición y nuevo offset de B."""
-        track_a = step_a.track
-        track_b = step_b.track
-        bar_sec = (60.0 / max(track_a.bpm, 1.0)) * BEATS_PER_BAR
-        bar_samples = max(1, int(bar_sec * master_sr))
-        a_len = stems_a["drums"].shape[1]
-        b_len = stems_b["drums"].shape[1]
-
-        long_bars = fit_transition_bars(
-            self.transition_bars, bar_samples, a_len - prev_offset, b_len
+        analysis = self._analyze_pair(
+            step_a, stems_a, step_b, stems_b, master_sr, prev_offset, prev_strategy
         )
-        est_trans = bar_samples * long_bars
-        cue_out_a = find_highlight_cue_out(stems_a, master_sr, track_a, prev_offset, est_trans)
-        cue_in_b_raw = find_highlight_cue_in(stems_b, master_sr, track_b)
-
-        probe_a = self._slice_stems(
-            stems_a, cue_out_a, min(a_len, cue_out_a + bar_samples * 8)
+        prediction = self._brain_prediction(analysis)
+        brain_choice = None if prediction is None else prediction.strategy_name
+        strategy = self._choose_strategy(
+            step_a, step_b, analysis, strategy_override, brain_choice
         )
-        probe_b = self._slice_stems(
-            stems_b, cue_in_b_raw, min(b_len, cue_in_b_raw + bar_samples * 8)
+        windows = self._prepare_windows(
+            step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis,
+            is_cut=strategy == TransitionStrategy.DRUM_ROLL_CUT,
         )
-        full_a_rms = max(1e-6, stem_rms(self._sum_stems(probe_a)))
-        full_b_rms = max(1e-6, stem_rms(self._sum_stems(probe_b)))
-        vox_a_rms = stem_rms(probe_a["vocals"])
-        vox_b_rms = stem_rms(probe_b["vocals"])
-
-        swap_ratio: float | None = None
-        duck_depth = 0.55
-        filt_intensity = 1.0
-
-        # Las reglas deciden siempre, igual en la CLI y en la GUI.
-        can_beatmatch = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=BEATMATCH_TOLERANCE)
-        if not can_beatmatch:
-            if strategy_override not in (None, TransitionStrategy.DRUM_ROLL_CUT):
-                logger.warning(
-                    "%s -> %s: el tempo difiere más de un %.0f%%; se ignora '%s' y se usa "
-                    "drum_roll_cut para no solapar pistas desfasadas.",
-                    track_a.file_name,
-                    track_b.file_name,
-                    BEATMATCH_TOLERANCE * 100,
-                    strategy_override.value,
-                )
-            strategy = TransitionStrategy.DRUM_ROLL_CUT
-        elif strategy_override is not None:
-            strategy = strategy_override
-        else:
-            strategy = choose_transition_strategy(
-                track_a,
-                track_b,
-                step_b.incoming_edge,
-                vocals_a_rms=vox_a_rms,
-                full_a_rms=full_a_rms,
-                vocals_b_rms=vox_b_rms,
-                full_b_rms=full_b_rms,
-                prev_strategy=prev_strategy,
-            )
-
-        brain_suggestion = self._brain_suggestion(
-            track_a, track_b, step_b, probe_a, probe_b,
-            vox_a_rms, vox_b_rms, full_a_rms, full_b_rms, prev_strategy,
-        )
-
-        stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-        if strategy == TransitionStrategy.DRUM_ROLL_CUT or not can_beatmatch:
-            stretch_rate = 1.0
-
-        trans_bars = (
-            DRUM_ROLL_CUT_BARS if strategy == TransitionStrategy.DRUM_ROLL_CUT else long_bars
-        )
-        trans_samples = bar_samples * trans_bars
-        outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
-
-        win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
-
-        b_entry = cue_in_b_raw
-        if strategy != TransitionStrategy.DRUM_ROLL_CUT:
-            # Tempo y fase finos medidos sobre las baterías reales de la ventana.
-            b_entry, stretch_rate = refine_beatmatch(
-                win_a["drums"],
-                stems_b["drums"],
-                cue_in_b_raw,
-                stretch_rate,
-                master_sr,
-                track_a.bpm,
-            )
-
-        b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
-        b_entry = max(0, min(b_entry, b_len - b_src_samples))
-        win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
-        if abs(stretch_rate - 1.0) >= 1e-4:
-            win_b_stretched = {
-                name: time_stretch_stem(audio, master_sr, stretch_rate)
-                for name, audio in win_b_raw.items()
-            }
-            min_b_len = min(trans_samples, *(a.shape[1] for a in win_b_stretched.values()))
-            win_b = {k: v[:, :min_b_len] for k, v in win_b_stretched.items()}
-        else:
-            win_b = win_b_raw
-
-        harmonic_ok = (
-            True
-            if step_b.incoming_edge is None
-            else step_b.incoming_edge.harmonic_compatible
-        )
-        transition_audio = render_transition_window(
-            win_a,
-            win_b,
-            master_sr,
-            strategy,
-            bar_samples,
-            harmonic_compatible=harmonic_ok,
-            bpm_a=track_a.bpm,
-            swap_point_ratio=swap_ratio,
-            ducking_depth=duck_depth,
-            filter_intensity=filt_intensity,
-            transition_bars=trans_bars,
-        )
-
-        extra_b = (
-            b_src_samples
-            if strategy != TransitionStrategy.DRUM_ROLL_CUT
-            else min(b_src_samples, b_len - b_entry)
-        )
-        next_offset = min(b_len, b_entry + extra_b)
-
-        context = bar_samples * 4
-        overlap = min(win_a["drums"].shape[1], win_b["drums"].shape[1])
-        has_drum_overlap = strategy != TransitionStrategy.DRUM_ROLL_CUT and overlap > 0
-        quality = measure_transition(
-            transition_audio,
-            body_a[:, max(0, outro_start_idx - context):outro_start_idx],
-            body_b[:, next_offset:next_offset + context],
-            master_sr,
-            drums_a=win_a["drums"][:, :overlap] if has_drum_overlap else None,
-            drums_b=win_b["drums"][:, :overlap] if has_drum_overlap else None,
-            bpm=track_a.bpm,
+        transition_audio, next_offset, quality = self._render_and_measure(
+            strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
         )
 
         # Rampa suave de tempo (2 compases) de `stretch_rate` -> `1.0` tras la transición
+        stretch_rate = windows.stretch_rate
+        bar_samples = analysis.bar_samples
         ramp_audio = np.zeros((2, 0), dtype=np.float32)
         if abs(stretch_rate - 1.0) >= 0.005 and next_offset + bar_samples * 2 < body_b.shape[1]:
             ramp_src = bar_samples * 2
@@ -492,15 +595,50 @@ class StemMixer:
             next_offset += ramp_src
 
         decision = TransitionDecision(
-            from_track=track_a.file_name,
-            to_track=track_b.file_name,
+            from_track=step_a.track.file_name,
+            to_track=step_b.track.file_name,
             strategy=strategy,
             stretch_rate=stretch_rate,
-            transition_bars=trans_bars,
-            brain_suggestion=brain_suggestion,
+            transition_bars=windows.trans_bars,
+            brain_suggestion=brain_choice,
             quality=quality,
         )
-        return outro_start_idx, transition_audio, ramp_audio, next_offset, decision
+        return windows.outro_start_idx, transition_audio, ramp_audio, next_offset, decision
+
+    def evaluate_strategies(
+        self,
+        step_a: SequencedStep,
+        step_b: SequencedStep,
+        strategies: tuple[TransitionStrategy, ...] = LONG_STRATEGIES,
+    ) -> StrategyEvaluation | None:
+        """Renderiza el cruce A -> B con cada estrategia larga y mide cada resultado.
+
+        Las ventanas (con su time-stretch) se preparan una sola vez y se comparten.
+        Devuelve None si el tempo no se puede cuadrar, porque entonces solo cabe
+        `drum_roll_cut` y no hay nada que comparar.
+        """
+        stems_a, body_a, master_sr = self._load_calibrated_track(step_a)
+        stems_b, body_b, _ = self._load_calibrated_track(step_b)
+        prev_offset = find_highlight_cue_in(stems_a, master_sr, step_a.track)
+        analysis = self._analyze_pair(
+            step_a, stems_a, step_b, stems_b, master_sr, prev_offset, None
+        )
+        if not analysis.can_beatmatch:
+            return None
+        windows = self._prepare_windows(
+            step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis, is_cut=False
+        )
+        qualities = {
+            strategy: self._render_and_measure(
+                strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
+            )[2]
+            for strategy in strategies
+        }
+        return StrategyEvaluation(
+            rule_strategy=analysis.rule_strategy,
+            qualities=qualities,
+            brain_features=analysis.brain_features,
+        )
 
     def render_mix(
         self,

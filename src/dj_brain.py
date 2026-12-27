@@ -1,13 +1,16 @@
 """Red neuronal PyTorch (Transformer + ResNet) que sugiere estrategias DJ.
 
-La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas de
-`src.mixer.choose_transition_strategy`, así que solo puede imitarlas. Por eso es
-asesora: su sugerencia se muestra en la interfaz y se registra junto a cada
-transición, pero la estrategia y los parámetros del audio los deciden las reglas.
+El preentrenamiento (`train_curriculum`) usa ejemplos sintéticos etiquetados por
+las reglas de `src.transitions.choose_transition_strategy`, así que con él la red
+solo imita esas reglas y es asesora: su sugerencia se muestra y se registra, pero
+no cambia el audio. `src.brain_training` la ajusta después con transiciones reales
+medidas; si en pares no vistos elige mejor que las reglas queda `validated` y
+`StemMixer(brain_decides=True)` le deja decidir.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -227,6 +230,17 @@ class DeepDJTransitionNet(nn.Module):
         context: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
         """Ejecuta la red completa y retorna logits, parámetros y activaciones."""
+        feat, activations = self.embed(stem_seq, context)
+        logits = self.strategy_head(feat)
+        mix_params = torch.sigmoid(self.params_head(feat))
+        return logits, mix_params, activations
+
+    def embed(
+        self,
+        stem_seq: torch.Tensor,
+        context: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[float]]:
+        """Cuerpo de la red: devuelve el vector de 256 rasgos y las activaciones."""
         h_seq = self.stem_proj(stem_seq) + self.pos_emb[:, :stem_seq.size(1), :]
         h_tr = self.transformer(h_seq)
         half = h_tr.size(1) // 2
@@ -246,10 +260,7 @@ class DeepDJTransitionNet(nn.Module):
 
         feat = self.bottleneck(h)
         activations.append(float(torch.tanh(feat.abs().mean()).item()))
-
-        logits = self.strategy_head(feat)
-        mix_params = torch.sigmoid(self.params_head(feat))
-        return logits, mix_params, activations
+        return feat, activations
 
 
 def _teacher_label_for_sample(
@@ -396,6 +407,31 @@ class DJBrainService:
         return self._is_trained
 
     @property
+    def metadata_path(self) -> Path:
+        """Informe del último entrenamiento con transiciones reales (junto a los pesos)."""
+        return self.weights_path.with_suffix(".json")
+
+    @property
+    def validated(self) -> bool:
+        """True si la red ganó a las reglas en pares reales que no vio al entrenar."""
+        if not self._is_trained or not self.metadata_path.is_file():
+            return False
+        try:
+            meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return bool(meta.get("validated", False))
+
+    def save_real_training(self, report: dict[str, object]) -> None:
+        """Guarda pesos e informe tras ajustar la red con transiciones reales."""
+        self.weights_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.model.state_dict(), self.weights_path)
+        self.metadata_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self._is_trained = True
+
+    @property
     def param_count(self) -> int:
         return self.model.count_parameters()
 
@@ -456,6 +492,8 @@ class DJBrainService:
 
         self.weights_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.model.state_dict(), self.weights_path)
+        # Los pesos sintéticos sustituyen a los validados: su informe ya no vale.
+        self.metadata_path.unlink(missing_ok=True)
         self._is_trained = True
 
         return TrainingReport(

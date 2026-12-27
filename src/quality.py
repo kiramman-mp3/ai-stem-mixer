@@ -48,6 +48,22 @@ class TransitionQuality:
     def ok(self) -> bool:
         return not self.warnings
 
+    @property
+    def score(self) -> float:
+        """Puntuación en (0, 1]: 1 es perfecto; baja con cada métrica que se acerca a su umbral.
+
+        Cada métrica se divide por su umbral y se eleva al cuadrado, de modo que
+        quedar a la mitad del umbral apenas resta y pasarlo resta mucho.
+        """
+        terms = [
+            max(0.0, self.peak_dbfs + 3.0) / (MAX_PEAK_DBFS + 3.0),
+            self.limited_ratio / MAX_LIMITED_RATIO,
+            self.loudness_jump_db / MAX_LOUDNESS_JUMP_DB,
+            max(0.0, self.bass_excess_db) / MAX_BASS_EXCESS_DB,
+            0.0 if self.beat_offset_ms is None else self.beat_offset_ms / MAX_BEAT_OFFSET_MS,
+        ]
+        return round(1.0 / (1.0 + sum(t * t for t in terms)), 4)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "peak_dbfs": self.peak_dbfs,
@@ -55,6 +71,7 @@ class TransitionQuality:
             "loudness_jump_db": self.loudness_jump_db,
             "bass_excess_db": self.bass_excess_db,
             "beat_offset_ms": self.beat_offset_ms,
+            "score": self.score,
             "warnings": list(self.warnings),
         }
 

@@ -29,6 +29,8 @@ class StudioLayoutMixin:
     """Maqueta la ventana: decks, waveform, playlist, monitor y log."""
 
     root: tk.Tk
+    bars_var: tk.StringVar
+    brain_decides_var: tk.BooleanVar
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self.root)
@@ -288,6 +290,16 @@ class StudioLayoutMixin:
             state="readonly",
             width=3,
         ).pack(side=tk.LEFT, padx=4)
+        tk.Checkbutton(
+            pl_ctrl,
+            text="La red decide",
+            variable=self.brain_decides_var,
+            bg=BG_CARD,
+            fg=FG_MUTED,
+            selectcolor=BG_ELEVATED,
+            activebackground=BG_CARD,
+            font=("Segoe UI", 8),
+        ).pack(side=tk.LEFT, padx=(4, 0))
         self._make_btn(
             pl_ctrl, "Probar Cruce (~2s)", self._on_preview_transition, "#0284c7"
         ).pack(side=tk.RIGHT)

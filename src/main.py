@@ -94,10 +94,39 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     mix_cmd.add_argument(
+        "--brain-decides",
+        action="store_true",
+        help=(
+            "Deja elegir la estrategia a DeepDJTransitionNet. Solo tiene efecto si "
+            "`train-brain` la validó; si no, deciden las reglas."
+        ),
+    )
+    mix_cmd.add_argument(
         "--quality-report",
         type=Path,
         default=None,
         help="Guarda en este JSON las métricas de calidad de cada transición.",
+    )
+
+    train_cmd = subparsers.add_parser(
+        "train-brain",
+        help=(
+            "Mide transiciones reales de la biblioteca y ajusta DeepDJTransitionNet; "
+            "solo la valida si elige mejor que las reglas en pares no vistos."
+        ),
+    )
+    train_cmd.add_argument(
+        "--pairs", type=int, default=40, help="Pares de canciones a medir (por defecto 40)."
+    )
+    train_cmd.add_argument(
+        "--transition-bars",
+        type=int,
+        choices=ALLOWED_TRANSITION_BARS,
+        default=DEFAULT_TRANSITION_BARS,
+        help=f"Compases de las transiciones medidas (por defecto {DEFAULT_TRANSITION_BARS}).",
+    )
+    train_cmd.add_argument(
+        "--folds", type=int, default=5, help="Particiones de la validación cruzada."
     )
 
     clean_cmd = subparsers.add_parser(
@@ -200,7 +229,17 @@ def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
         t = step.track
         print(f"  {step.position + 1}. {t.file_name} | {t.bpm:.1f} BPM | {t.camelot_code}")
 
-    mixer = StemMixer(db, transition_bars=args.transition_bars)
+    brain = None
+    if args.brain_decides:
+        from src.dj_brain import DJBrainService
+
+        brain = DJBrainService()
+    mixer = StemMixer(
+        db,
+        brain=brain,
+        transition_bars=args.transition_bars,
+        brain_decides=args.brain_decides,
+    )
     result = mixer.render_mix(
         plan,
         output_path,
@@ -262,6 +301,34 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `train-brain`: mide pares reales, valida y guarda la red."""
+    from src.brain_training import choose_pairs, collect_samples, train_on_real
+    from src.dj_brain import DJBrainService
+
+    tracks = [t for t in db.list_tracks() if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))]
+    if len(tracks) < 2:
+        print("Error: hacen falta al menos 2 pistas con stems.", file=sys.stderr)
+        return 1
+    plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
+    pairs = choose_pairs(plan, tracks, args.pairs)
+    print(f"[train-brain] Midiendo {len(pairs)} pares ({args.transition_bars} compases)...")
+    mixer = StemMixer(db, transition_bars=args.transition_bars)
+    cache = Path(args.db).resolve().parent / "brain_dataset.npz"
+    samples = collect_samples(mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"))
+    if len(samples) < args.folds:
+        print(
+            f"Error: solo se midieron {len(samples)} pares; hacen falta {args.folds}.",
+            file=sys.stderr,
+        )
+        return 1
+    service = DJBrainService()
+    report = train_on_real(service, samples, folds=args.folds, on_progress=print)
+    print(f"[train-brain] {report.summary}")
+    print(f"[train-brain] Pesos e informe en {service.weights_path} y {service.metadata_path}")
+    return 0
 
 
 def handle_clean(args: argparse.Namespace, db: DatabaseManager) -> int:
@@ -339,6 +406,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_scan(args, db)
     if args.command == "build-mix":
         return handle_build_mix(args, db)
+    if args.command == "train-brain":
+        return handle_train_brain(args, db)
     if args.command == "clean":
         return handle_clean(args, db)
     if args.command == "refine-bpm":
