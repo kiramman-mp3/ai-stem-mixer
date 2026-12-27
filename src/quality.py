@@ -92,10 +92,15 @@ def low_band(audio: np.ndarray, sample_rate: int, cutoff_hz: float = BASS_CUTOFF
     return sosfilt(sos, audio, axis=-1)
 
 
+def onset_hop(sample_rate: int, hop_ms: float = 1.0) -> int:
+    """Muestras por trama de la envolvente (≈ `hop_ms`; exacto solo si sr es múltiplo de 1000)."""
+    return max(1, int(sample_rate * hop_ms / 1000.0))
+
+
 def onset_envelope(audio: np.ndarray, sample_rate: int, hop_ms: float = 1.0) -> np.ndarray:
-    """Envolvente de ataques: aumento positivo de energía por trama de `hop_ms`."""
+    """Envolvente de ataques: aumento positivo de energía por trama de `onset_hop` muestras."""
     mono = _mono(audio)
-    hop = max(1, int(sample_rate * hop_ms / 1000.0))
+    hop = onset_hop(sample_rate, hop_ms)
     frames = mono.size // hop
     if frames < 3:
         return np.zeros(0)
@@ -121,7 +126,8 @@ def beat_offset_ms(
     if n < 8 or not np.any(env_a[:n]) or not np.any(env_b[:n]):
         return None
     env_a, env_b = env_a[:n], env_b[:n]
-    max_lag = max(1, min(n - 1, int(0.5 * 60_000.0 / max(bpm, 1.0))))
+    frame_ms = onset_hop(sample_rate) * 1000.0 / sample_rate
+    max_lag = max(1, min(n - 1, int(0.5 * 60_000.0 / max(bpm, 1.0) / frame_ms)))
     best_lag, best_score = 0, -np.inf
     for lag in range(-max_lag, max_lag + 1):
         if lag >= 0:
@@ -130,7 +136,7 @@ def beat_offset_ms(
             score = float(np.dot(env_a[: n + lag], env_b[-lag:]))
         if score > best_score:
             best_lag, best_score = lag, score
-    return float(abs(best_lag))  # tramas de 1 ms
+    return float(abs(best_lag)) * frame_ms
 
 
 def measure_transition(
