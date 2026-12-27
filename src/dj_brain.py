@@ -1,7 +1,16 @@
-"""Red neuronal profunda PyTorch (Transformer + ResNet) para decisiones DJ y verificación."""
+"""Red neuronal PyTorch (Transformer + ResNet) que sugiere estrategias DJ.
+
+El preentrenamiento (`train_curriculum`) usa ejemplos sintéticos etiquetados por
+las reglas de `src.transitions.choose_transition_strategy`, así que con él la red
+solo imita esas reglas y es asesora: su sugerencia se muestra y se registra, pero
+no cambia el audio. `src.brain_training` la ajusta después con transiciones reales
+medidas; si en pares no vistos elige mejor que las reglas queda `validated` y
+`StemMixer(brain_decides=True)` le deja decidir.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +45,6 @@ class DJBrainPrediction:
     swap_point: float
     ducking_depth: float
     filter_intensity: float
-    predicted_reward: float
     layer_activations: list[float]
 
 
@@ -212,7 +220,6 @@ class DeepDJTransitionNet(nn.Module):
 
         self.strategy_head = nn.Linear(256, len(STRATEGY_ORDER))
         self.params_head = nn.Linear(256, 3)
-        self.reward_head = nn.Linear(256, 1)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -221,8 +228,19 @@ class DeepDJTransitionNet(nn.Module):
         self,
         stem_seq: torch.Tensor,
         context: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[float]]:
-        """Ejecuta la red completa y retorna logits, parámetros, reward y activaciones."""
+    ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
+        """Ejecuta la red completa y retorna logits, parámetros y activaciones."""
+        feat, activations = self.embed(stem_seq, context)
+        logits = self.strategy_head(feat)
+        mix_params = torch.sigmoid(self.params_head(feat))
+        return logits, mix_params, activations
+
+    def embed(
+        self,
+        stem_seq: torch.Tensor,
+        context: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[float]]:
+        """Cuerpo de la red: devuelve el vector de 256 rasgos y las activaciones."""
         h_seq = self.stem_proj(stem_seq) + self.pos_emb[:, :stem_seq.size(1), :]
         h_tr = self.transformer(h_seq)
         half = h_tr.size(1) // 2
@@ -242,11 +260,7 @@ class DeepDJTransitionNet(nn.Module):
 
         feat = self.bottleneck(h)
         activations.append(float(torch.tanh(feat.abs().mean()).item()))
-
-        logits = self.strategy_head(feat)
-        mix_params = torch.sigmoid(self.params_head(feat))
-        reward = torch.sigmoid(self.reward_head(feat)).squeeze(-1)
-        return logits, mix_params, reward, activations
+        return feat, activations
 
 
 def _teacher_label_for_sample(
@@ -256,55 +270,30 @@ def _teacher_label_for_sample(
     vox_b: float,
     rms_ratio: float,
     prev_strategy: str | None,
-) -> tuple[int, tuple[float, float, float], float]:
-    """Genera etiquetas supervisadas y parámetros óptimos según la guía DJ profesional."""
+) -> tuple[int, tuple[float, float, float]]:
+    """Etiqueta un ejemplo sintético con las mismas reglas que usa el mixer."""
     if not can_beatmatch:
-        return (
-            STRATEGY_TO_IDX["drum_roll_cut"],
-            (0.50, 0.45, 0.70),
-            0.78 if harmonic_ok else 0.72,
-        )
-
+        return STRATEGY_TO_IDX["drum_roll_cut"], (0.50, 0.45, 0.70)
     if vox_a >= 0.32 and vox_b >= 0.32 and prev_strategy != "stem_swap":
-        return (
-            STRATEGY_TO_IDX["stem_swap"],
-            (0.50, 0.65, 0.55),
-            0.92 if harmonic_ok else 0.84,
-        )
-
+        return STRATEGY_TO_IDX["stem_swap"], (0.50, 0.65, 0.55)
     if vox_a >= 0.34 and vox_b <= 0.28 and prev_strategy != "acapella_out":
-        return (
-            STRATEGY_TO_IDX["acapella_out"],
-            (0.50, 0.68, 0.60),
-            0.95 if harmonic_ok else 0.86,
-        )
-
+        return STRATEGY_TO_IDX["acapella_out"], (0.50, 0.68, 0.60)
     if rms_ratio > 1.12:
-        return (
-            STRATEGY_TO_IDX["filter_sweep"],
-            (0.75, 0.45, 0.90),
-            0.93 if harmonic_ok else 0.85,
-        )
-
+        return STRATEGY_TO_IDX["filter_sweep"], (0.75, 0.45, 0.90)
     swap_pt = 0.65 if harmonic_ok else 0.55
-    return (
-        STRATEGY_TO_IDX["bass_swap"],
-        (swap_pt, 0.50, 0.65),
-        0.94 if harmonic_ok else 0.85,
-    )
+    return STRATEGY_TO_IDX["bass_swap"], (swap_pt, 0.50, 0.65)
 
 
 def _generate_curriculum_dataset(
     num_samples: int = 900,
     seed: int = 42,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Construye un dataset balanceado con matrices de stems y contexto musical."""
     rng = np.random.default_rng(seed)
     seqs = np.zeros((num_samples, 16, 4), dtype=np.float32)
     ctxs = np.zeros((num_samples, 20), dtype=np.float32)
     y_strat = np.zeros(num_samples, dtype=np.int64)
     y_params = np.zeros((num_samples, 3), dtype=np.float32)
-    y_reward = np.zeros(num_samples, dtype=np.float32)
 
     for i in range(num_samples):
         bpm_a = float(rng.uniform(78.0, 155.0))
@@ -369,7 +358,7 @@ def _generate_curriculum_dataset(
             prev_strategy=prev_opt,
         )
 
-        label, (swap_pt, duck, filt), rew = _teacher_label_for_sample(
+        label, (swap_pt, duck, filt) = _teacher_label_for_sample(
             can_bm, harmonic_ok, vox_a, vox_b, rms_ratio, prev_opt
         )
         y_strat[i] = label
@@ -379,14 +368,12 @@ def _generate_curriculum_dataset(
             (duck - 0.25) / 0.47,
             (filt - 0.35) / 0.65,
         ]
-        y_reward[i] = rew
 
     return (
         torch.from_numpy(seqs),
         torch.from_numpy(ctxs),
         torch.from_numpy(y_strat),
         torch.from_numpy(y_params),
-        torch.from_numpy(y_reward),
     )
 
 
@@ -403,11 +390,46 @@ class DJBrainService:
         if self.weights_path.is_file():
             try:
                 state = torch.load(self.weights_path, map_location=self.device, weights_only=True)
+                # Los checkpoints antiguos traen una cabeza de reward que ya no existe.
+                state = {k: v for k, v in state.items() if not k.startswith("reward_head.")}
                 self.model.load_state_dict(state)
                 self.model.eval()
                 self._is_trained = True
             except Exception as exc:
-                logger.warning("No se pudo cargar %s (%s); se reentrenará.", self.weights_path, exc)
+                logger.warning(
+                    "No se pudo cargar %s (%s); la red queda sin entrenar.",
+                    self.weights_path,
+                    exc,
+                )
+
+    @property
+    def is_trained(self) -> bool:
+        return self._is_trained
+
+    @property
+    def metadata_path(self) -> Path:
+        """Informe del último entrenamiento con transiciones reales (junto a los pesos)."""
+        return self.weights_path.with_suffix(".json")
+
+    @property
+    def validated(self) -> bool:
+        """True si la red ganó a las reglas en pares reales que no vio al entrenar."""
+        if not self._is_trained or not self.metadata_path.is_file():
+            return False
+        try:
+            meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return bool(meta.get("validated", False))
+
+    def save_real_training(self, report: dict[str, object]) -> None:
+        """Guarda pesos e informe tras ajustar la red con transiciones reales."""
+        self.weights_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.model.state_dict(), self.weights_path)
+        self.metadata_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self._is_trained = True
 
     @property
     def param_count(self) -> int:
@@ -419,14 +441,24 @@ class DJBrainService:
         num_samples: int = 960,
         batch_size: int = 64,
         lr: float = 4e-4,
+        seed: int = 42,
     ) -> TrainingReport:
-        """Entrena la red neuronal profunda y guarda el checkpoint `.pt`."""
-        seqs, ctxs, y_strat, y_params, y_rew = _generate_curriculum_dataset(num_samples=num_samples)
+        """Entrena la red desde cero con `seed` fija y guarda el checkpoint `.pt`.
+
+        Con la misma semilla el resultado es reproducible: los pesos iniciales,
+        los datos sintéticos y el orden de los lotes salen de ella.
+        """
+        torch.manual_seed(seed)
+        self.model = DeepDJTransitionNet().to(self.device)
+        generator = torch.Generator(device=self.device).manual_seed(seed)
+        seqs, ctxs, y_strat, y_params = _generate_curriculum_dataset(
+            num_samples=num_samples, seed=seed
+        )
         split = int(num_samples * 0.85)
         tr_seq, val_seq = seqs[:split].to(self.device), seqs[split:].to(self.device)
         tr_ctx, val_ctx = ctxs[:split].to(self.device), ctxs[split:].to(self.device)
         tr_st, val_st = y_strat[:split].to(self.device), y_strat[split:].to(self.device)
-        tr_pm, tr_rw = y_params[:split].to(self.device), y_rew[:split].to(self.device)
+        tr_pm = y_params[:split].to(self.device)
 
         optimizer = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=1e-4)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
@@ -434,17 +466,15 @@ class DJBrainService:
         self.model.train()
         last_loss = 0.0
         for _ in range(epochs):
-            perm = torch.randperm(split, device=self.device)
+            perm = torch.randperm(split, device=self.device, generator=generator)
             epoch_loss = 0.0
             batches = 0
             for start in range(0, split, batch_size):
                 idx = perm[start:start + batch_size]
                 optimizer.zero_grad()
-                logits, pred_p, pred_r, _ = self.model(tr_seq[idx], tr_ctx[idx])
-                loss = (
-                    F.cross_entropy(logits, tr_st[idx])
-                    + 0.5 * F.mse_loss(pred_p, tr_pm[idx])
-                    + 0.5 * F.mse_loss(pred_r, tr_rw[idx])
+                logits, pred_p, _ = self.model(tr_seq[idx], tr_ctx[idx])
+                loss = F.cross_entropy(logits, tr_st[idx]) + 0.5 * F.mse_loss(
+                    pred_p, tr_pm[idx]
                 )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -456,12 +486,14 @@ class DJBrainService:
 
         self.model.eval()
         with torch.no_grad():
-            val_logits, _, _, _ = self.model(val_seq, val_ctx)
+            val_logits, _, _ = self.model(val_seq, val_ctx)
             preds = val_logits.argmax(dim=-1)
             val_acc = float((preds == val_st).float().mean().item())
 
         self.weights_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.model.state_dict(), self.weights_path)
+        # Los pesos sintéticos sustituyen a los validados: su informe ya no vale.
+        self.metadata_path.unlink(missing_ok=True)
         self._is_trained = True
 
         return TrainingReport(
@@ -472,28 +504,29 @@ class DJBrainService:
             weights_path=self.weights_path,
         )
 
-    def ensure_ready(self) -> None:
-        if not self._is_trained:
-            self.train_curriculum(epochs=8, num_samples=640)
-
     def predict(
         self,
         stems_a_mat: np.ndarray,
         stems_b_mat: np.ndarray,
         context_vec: np.ndarray,
-    ) -> DJBrainPrediction:
-        """Ejecuta inferencia neuronal y devuelve estrategia, parámetros y activaciones."""
-        self.ensure_ready()
+    ) -> DJBrainPrediction | None:
+        """Devuelve la sugerencia de la red, o None si no hay pesos entrenados.
+
+        Nunca entrena por su cuenta: entrenar es una acción explícita
+        (`train_curriculum`), para que un render no se bloquee ni cambie
+        según exista o no el archivo de pesos.
+        """
+        if not self._is_trained:
+            return None
         seq = np.concatenate([stems_a_mat, stems_b_mat], axis=0)[None, :, :]
         seq_t = torch.from_numpy(seq.astype(np.float32)).to(self.device)
         ctx_t = torch.from_numpy(context_vec[None, :].astype(np.float32)).to(self.device)
 
         self.model.eval()
         with torch.no_grad():
-            logits, raw_params, raw_rew, acts = self.model(seq_t, ctx_t)
+            logits, raw_params, acts = self.model(seq_t, ctx_t)
             probs_arr = F.softmax(logits[0], dim=-1).cpu().numpy()
             p = raw_params[0].cpu().numpy()
-            rew = float(raw_rew[0].item())
 
         best_idx = int(np.argmax(probs_arr))
         probs = {name: round(float(probs_arr[i]), 4) for i, name in enumerate(STRATEGY_ORDER)}
@@ -503,7 +536,6 @@ class DJBrainService:
             swap_point=round(float(0.42 + p[0] * 0.36), 3),
             ducking_depth=round(float(0.25 + p[1] * 0.47), 3),
             filter_intensity=round(float(0.35 + p[2] * 0.65), 3),
-            predicted_reward=round(rew, 4),
             layer_activations=[round(a, 4) for a in acts],
         )
         self.last_prediction = pred
@@ -527,8 +559,8 @@ def verify_neural_networks(
     try:
         dummy_seq = torch.randn(2, 16, 4)
         dummy_ctx = torch.randn(2, 20)
-        logits, params, rew, _ = net(dummy_seq, dummy_ctx)
-        loss = logits.sum() + params.sum() + rew.sum()
+        logits, params, _ = net(dummy_seq, dummy_ctx)
+        loss = logits.sum() + params.sum()
         loss.backward()
         grad_ok = all(
             p.grad is not None and torch.isfinite(p.grad).all().item()

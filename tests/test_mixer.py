@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
+import soundfile as sf
 
-from src.db import TrackMetadata
+from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.mixer import (
     StemMixer,
     TransitionStrategy,
@@ -14,22 +18,19 @@ from src.mixer import (
     apply_progressive_highpass,
     apply_progressive_lowpass,
     apply_tempo_ramp,
-    apply_vocal_reverb_echo,
     choose_transition_strategy,
     compute_beatmatch_rate,
-    compute_loudness_gain,
     compute_vocal_ducking_envelope,
-    evaluate_mix_reward,
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
     fit_stem_gains,
-    phase_lock_b_entry,
+    fit_transition_bars,
+    refine_beatmatch,
     render_transition_window,
     soft_limit_master,
-    synthesize_noise_sweep,
 )
-from src.sequencer import TransitionEdge
+from src.sequencer import SequencedStep, TransitionEdge
 
 
 def _track(
@@ -62,6 +63,84 @@ def _track(
     )
 
 
+def _build_library(
+    root: Path,
+    sr: int = 8000,
+    bpms: tuple[float, ...] = (120.0, 123.0),
+    seconds: int = 20,
+) -> tuple[DatabaseManager, list[SequencedStep]]:
+    """Crea pistas sintéticas con stems en caché y devuelve la base y el plan."""
+    db = DatabaseManager(root / "e2e.db")
+    steps: list[SequencedStep] = []
+    rng = np.random.default_rng(7)
+    for idx, bpm in enumerate(bpms, start=1):
+        orig_path = root / f"track_{idx}.wav"
+        stem_dir = root / f"stems_{idx}"
+        stem_dir.mkdir()
+        n = sr * seconds
+        parts = {
+            k: (rng.normal(0, 0.05, size=(n, 2))).astype(np.float32)
+            for k in ("vocals", "drums", "bass", "other")
+        }
+        orig = sum(parts.values())
+        sf.write(str(orig_path), orig, sr, subtype="PCM_24")
+        for k, arr in parts.items():
+            sf.write(str(stem_dir / f"{k}.wav"), arr, sr, subtype="PCM_24")
+
+        beat = 60.0 / bpm
+        meta = TrackMetadata(
+            file_hash=f"h_{idx}",
+            file_path=str(orig_path),
+            file_name=orig_path.name,
+            file_size_bytes=orig_path.stat().st_size,
+            duration_sec=float(seconds),
+            sample_rate=sr,
+            bpm=bpm,
+            beat_grid=[i * beat for i in range(int(seconds / beat))],
+            downbeat_grid=[i * beat * 4 for i in range(int(seconds / (beat * 4)))],
+            rms_energy=0.15,
+            key_musical="A minor",
+            camelot_code="8A",
+            intro_start_sec=0.0,
+            intro_end_sec=seconds * 0.2,
+            outro_start_sec=seconds * 0.7,
+            outro_end_sec=float(seconds),
+            vocal_ratio_intro=0.1,
+            vocal_ratio_outro=0.2,
+        )
+        tid = db.upsert_track(meta)
+        db.upsert_stems_cache(
+            StemCacheRecord(
+                track_id=tid,
+                file_hash=meta.file_hash,
+                model_name="htdemucs",
+                cache_dir=str(stem_dir),
+                vocals_path=str(stem_dir / "vocals.wav"),
+                drums_path=str(stem_dir / "drums.wav"),
+                bass_path=str(stem_dir / "bass.wav"),
+                other_path=str(stem_dir / "other.wav"),
+                sample_rate=sr,
+                normalized_peak_db=-1.0,
+            )
+        )
+        saved = db.get_track_by_hash(meta.file_hash)
+        assert saved is not None
+        steps.append(SequencedStep(position=idx - 1, track=saved))
+    return db, steps
+
+
+class _StubBrain:
+    """Red falsa que siempre sugiere lo mismo, para comprobar que no altera el audio."""
+
+    def __init__(self, suggestion: str) -> None:
+        self.suggestion = suggestion
+        self.calls = 0
+
+    def predict(self, *_args: object) -> SimpleNamespace:
+        self.calls += 1
+        return SimpleNamespace(strategy_name=self.suggestion)
+
+
 class TestMixer(unittest.TestCase):
     def test_choose_transition_strategy(self) -> None:
         t_a = _track(1, v_out=0.1)
@@ -85,6 +164,31 @@ class TestMixer(unittest.TestCase):
             choose_transition_strategy(t_a, t_b_clash, clash_edge),
             TransitionStrategy.DRUM_ROLL_CUT,
         )
+
+        # Tempo imposible de cuadrar aunque la tonalidad encaje: nunca bass_swap desfasado
+        harmonic_far_bpm = TransitionEdge(1, 2, 20.0, 0.13, False, 0.0, True)
+        t_b_far = _track(2, bpm=140.0, v_in=0.1)
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b_far, harmonic_far_bpm),
+            TransitionStrategy.DRUM_ROLL_CUT,
+        )
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b_far, None),
+            TransitionStrategy.DRUM_ROLL_CUT,
+        )
+
+    def test_unmatchable_tempo_overrides_user_strategy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root, bpms=(120.0, 140.0))
+            with self.assertLogs("src.mixer", level="WARNING"):
+                res = StemMixer(db).render_mix(
+                    steps,
+                    root / "set.wav",
+                    strategy_overrides={("h_1", "h_2"): TransitionStrategy.BASS_SWAP},
+                )
+            self.assertEqual(res.transitions[0].strategy, TransitionStrategy.DRUM_ROLL_CUT)
+            self.assertEqual(res.transitions[0].stretch_rate, 1.0)
 
     def test_soft_limit_master_prevents_clipping(self) -> None:
         sr = 44100
@@ -119,24 +223,11 @@ class TestMixer(unittest.TestCase):
             self.assertEqual(out.shape[0], 2)
             self.assertGreater(out.shape[1], 0)
 
-    def test_evaluate_mix_reward_penalizes_clash(self) -> None:
-        n = 100
-        drums = np.ones((2, n), dtype=np.float32) * 0.25
-        clean_a = np.concatenate([np.ones(50), np.zeros(50)]).astype(np.float32)
-        clean_b = 1.0 - clean_a
-        clash = np.ones(n, dtype=np.float32)
-
-        good_score = evaluate_mix_reward(clean_a, clean_b, clean_a, clean_b, drums)
-        bad_score = evaluate_mix_reward(clash, clash, clash, clash, drums)
-        self.assertGreater(good_score, bad_score)
-
     def test_dsp_effects_preserve_shape(self) -> None:
         sr = 8000
         audio = np.random.default_rng(42).normal(0, 0.2, size=(2, 4000)).astype(np.float32)
         hpf = apply_progressive_highpass(audio, sr, num_slices=8)
-        rev = apply_vocal_reverb_echo(audio, sr)
         self.assertEqual(hpf.shape, audio.shape)
-        self.assertEqual(rev.shape, audio.shape)
 
     def test_compute_beatmatch_rate_half_double_time(self) -> None:
         self.assertAlmostEqual(compute_beatmatch_rate(99.38, 198.76), 1.0, places=3)
@@ -166,15 +257,6 @@ class TestMixer(unittest.TestCase):
         self.assertEqual(len(duck), 4000)
         self.assertLess(float(np.mean(duck[1200:1800])), 0.7)
 
-        sweep = synthesize_noise_sweep(2000, sr, rising=True, level=0.05)
-        self.assertEqual(sweep.shape, (2, 2000))
-
-        stems = {
-            name: np.ones((2, 1000), dtype=np.float32) * 0.02
-            for name in ("vocals", "drums", "bass", "other")
-        }
-        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 1.25)
-
         drums = np.zeros((2, 2000), dtype=np.float32)
         drums[:, 1050] = 0.9
         self.assertEqual(align_beat_transient(drums, 1000, sr, search_ms=80), 1050)
@@ -200,13 +282,6 @@ class TestMixer(unittest.TestCase):
         self.assertGreaterEqual(cue_out, sr * 48)
         self.assertLessEqual(cue_out, sr * 68)
 
-        d_a = np.zeros((2, sr * 6), dtype=np.float32)
-        d_b = np.zeros((2, sr * 10), dtype=np.float32)
-        d_a[:, 0] = 0.9
-        d_b[:, sr * 2 + 40] = 0.9  # 40ms desplazado respecto a sr*2
-        locked = phase_lock_b_entry(d_a, d_b, sr * 2, sr, max_shift_ms=100)
-        self.assertAlmostEqual(locked, sr * 2 + 40, delta=10)
-
     def test_fit_stem_gains_recovers_original_balance(self) -> None:
         rng = np.random.default_rng(99)
         n = 4096
@@ -221,14 +296,6 @@ class TestMixer(unittest.TestCase):
             self.assertAlmostEqual(fitted[k], expected, places=2)
 
     def test_apply_tempo_ramp_and_end_to_end_streaming_render(self) -> None:
-        import tempfile
-        from pathlib import Path
-
-        import soundfile as sf
-
-        from src.db import DatabaseManager, StemCacheRecord
-        from src.sequencer import SequencedStep
-
         sr = 8000
         sig = np.sin(np.linspace(0, 400, sr * 2, dtype=np.float32))[None, :].repeat(2, 0) * 0.2
         ramped = apply_tempo_ramp(sig, sr, start_rate=1.04, end_rate=1.0)
@@ -237,62 +304,7 @@ class TestMixer(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            db = DatabaseManager(root / "e2e.db")
-            steps: list[SequencedStep] = []
-            rng = np.random.default_rng(7)
-            for idx, (bpm, cam) in enumerate(((120.0, "8A"), (123.0, "8A")), start=1):
-                orig_path = root / f"track_{idx}.wav"
-                stem_dir = root / f"stems_{idx}"
-                stem_dir.mkdir()
-                n = sr * 20
-                parts = {
-                    k: (rng.normal(0, 0.05, size=(n, 2))).astype(np.float32)
-                    for k in ("vocals", "drums", "bass", "other")
-                }
-                orig = sum(parts.values())
-                sf.write(str(orig_path), orig, sr, subtype="PCM_24")
-                for k, arr in parts.items():
-                    sf.write(str(stem_dir / f"{k}.wav"), arr, sr, subtype="PCM_24")
-
-                meta = TrackMetadata(
-                    file_hash=f"h_{idx}",
-                    file_path=str(orig_path),
-                    file_name=orig_path.name,
-                    file_size_bytes=orig_path.stat().st_size,
-                    duration_sec=20.0,
-                    sample_rate=sr,
-                    bpm=bpm,
-                    beat_grid=[i * 0.5 for i in range(40)],
-                    downbeat_grid=[i * 2.0 for i in range(10)],
-                    rms_energy=0.15,
-                    key_musical="A minor",
-                    camelot_code=cam,
-                    intro_start_sec=0.0,
-                    intro_end_sec=4.0,
-                    outro_start_sec=14.0,
-                    outro_end_sec=20.0,
-                    vocal_ratio_intro=0.1,
-                    vocal_ratio_outro=0.2,
-                )
-                tid = db.upsert_track(meta)
-                db.upsert_stems_cache(
-                    StemCacheRecord(
-                        track_id=tid,
-                        file_hash=meta.file_hash,
-                        model_name="htdemucs",
-                        cache_dir=str(stem_dir),
-                        vocals_path=str(stem_dir / "vocals.wav"),
-                        drums_path=str(stem_dir / "drums.wav"),
-                        bass_path=str(stem_dir / "bass.wav"),
-                        other_path=str(stem_dir / "other.wav"),
-                        sample_rate=sr,
-                        normalized_peak_db=-1.0,
-                    )
-                )
-                saved = db.get_track_by_hash(meta.file_hash)
-                assert saved is not None
-                steps.append(SequencedStep(position=idx - 1, track=saved))
-
+            db, steps = _build_library(root, sr=sr)
             mixer = StemMixer(db)
             out_wav = root / "master.wav"
             res = mixer.render_mix(
@@ -302,6 +314,12 @@ class TestMixer(unittest.TestCase):
             )
             self.assertTrue(out_wav.is_file())
             self.assertEqual(res.transitions[0].strategy, TransitionStrategy.FILTER_SWEEP)
+            quality = res.transitions[0].quality
+            assert quality is not None
+            self.assertIsNotNone(quality.beat_offset_ms)
+            self.assertIsNotNone(res.master_peak_dbfs)
+            assert res.master_peak_dbfs is not None
+            self.assertLessEqual(res.master_peak_dbfs, -0.9)  # techo del limitador: -1 dBFS
             self.assertGreater(res.duration_sec, 10.0)
             # stem_gains debe haberse cacheado en SQLite
             rec1 = db.get_stems_by_hash("h_1")
@@ -314,6 +332,162 @@ class TestMixer(unittest.TestCase):
             )
             self.assertTrue(prev_wav.is_file())
             self.assertEqual(prev_res.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
+
+    def test_brain_suggestion_never_changes_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root)
+            plain = StemMixer(db).render_mix(steps, root / "plain.wav")
+            brain = _StubBrain("drum_roll_cut")
+            advised = StemMixer(db, brain=brain).render_mix(steps, root / "advised.wav")
+
+            self.assertEqual(brain.calls, 1)
+            self.assertEqual(plain.transitions[0].strategy, advised.transitions[0].strategy)
+            self.assertIsNone(plain.transitions[0].brain_suggestion)
+            self.assertEqual(advised.transitions[0].brain_suggestion, "drum_roll_cut")
+            audio_plain, _ = sf.read(str(plain.output_path))
+            audio_advised, _ = sf.read(str(advised.output_path))
+            np.testing.assert_array_equal(audio_plain, audio_advised)
+
+    def test_transition_bars_are_configurable(self) -> None:
+        sr = 8000
+        bar = int(sr * 2.0)  # 120 BPM
+        n = bar * 40
+        stems = {
+            k: np.ones((2, n), dtype=np.float32) * 0.1
+            for k in ("vocals", "drums", "bass", "other")
+        }
+        for bars in (4, 16):
+            out = render_transition_window(
+                stems, stems, sr, TransitionStrategy.BASS_SWAP, bar, transition_bars=bars
+            )
+            self.assertEqual(out.shape[1], bar * bars)
+        cut = render_transition_window(
+            stems, stems, sr, TransitionStrategy.DRUM_ROLL_CUT, bar, transition_bars=16
+        )
+        self.assertEqual(cut.shape[1], bar * 4 * 2)  # 4 compases de loop + 4 de entrada de B
+
+        with self.assertRaises(ValueError):
+            StemMixer(None, transition_bars=5)  # type: ignore[arg-type]
+
+    def test_bass_swap_happens_on_last_downbeat_by_default(self) -> None:
+        sr = 8000
+        bar = sr * 2
+        bars = 16
+        n = bar * bars
+        silent = {k: np.zeros((2, n), dtype=np.float32) for k in ("vocals", "drums", "other")}
+        stems_a = {**silent, "bass": np.ones((2, n), dtype=np.float32)}
+        stems_b = {**silent, "bass": np.ones((2, n), dtype=np.float32) * -1.0}
+        out = render_transition_window(
+            stems_a, stems_b, sr, TransitionStrategy.BASS_SWAP, bar, transition_bars=bars
+        )
+        # Durante los 16 compases suena solo el bajo de A; el de B entra en el compás 17.
+        np.testing.assert_allclose(out[:, : n - 2048], 1.0)
+        self.assertLess(float(out[0, -1]), 0.0)
+
+    def test_fit_transition_bars_shrinks_for_short_tracks(self) -> None:
+        bar = 100
+        self.assertEqual(fit_transition_bars(16, bar, 10_000, 10_000), 16)
+        self.assertEqual(fit_transition_bars(16, bar, 1_000, 10_000), 4)
+        self.assertEqual(fit_transition_bars(32, bar, 10_000, 1_700), 8)
+
+    def test_refine_beatmatch_corrects_drift_and_phase(self) -> None:
+        from src.quality import beat_offset_ms
+
+        sr = 8000
+
+        def clicks(seconds: float, bpm: float, start_sec: float = 0.0) -> np.ndarray:
+            out = np.zeros((2, int(sr * seconds)), dtype=np.float32)
+            t = start_sec
+            while t < seconds - 0.01:
+                i = int(t * sr)
+                out[:, i:i + 40] = 0.8
+                t += 60.0 / bpm
+            return out
+
+        bars16 = 16 * 4 * 0.5  # 32 s a 120 BPM
+        drums_a = clicks(bars16, 120.0)
+        # B va de verdad a 120,5 BPM (los metadatos dirían 120) y su rejilla está
+        # desplazada respecto a la entrada estimada (10 s).
+        drums_b = clicks(60.0, 120.5, start_sec=0.07)
+        entry = sr * 10
+
+        def offset_after(entry_idx: int, rate: float) -> float:
+            n_src = int(drums_a.shape[1] * rate)
+            src = drums_b[:, entry_idx:entry_idx + n_src]
+            x_new = np.linspace(0.0, src.shape[1] - 1, drums_a.shape[1])
+            stretched = np.stack([np.interp(x_new, np.arange(src.shape[1]), ch) for ch in src])
+            last = drums_a.shape[1] - sr * 4
+            off = beat_offset_ms(drums_a[:, last:], stretched[:, last:], sr, 120.0)
+            assert off is not None
+            return off
+
+        self.assertGreater(offset_after(entry, 1.0), 40.0)
+        new_entry, new_rate = refine_beatmatch(drums_a, drums_b, entry, 1.0, sr, 120.0)
+        self.assertAlmostEqual(new_rate, 120.0 / 120.5, delta=0.0006)
+        self.assertLess(offset_after(new_entry, new_rate), 8.0)
+
+    def test_time_stretch_keeps_beat_timing(self) -> None:
+        from src.dsp import time_stretch_stem
+        from src.quality import onset_envelope, onset_hop
+
+        sr = 22050
+        src = np.zeros((2, sr * 30), dtype=np.float32)
+        period = 60.0 / 103.55
+        for k in range(int(29.5 / period)):
+            i = int(k * period * sr)
+            src[:, i:i + 100] = 0.8
+        rate = 0.9905
+        out = time_stretch_stem(src, sr, rate)
+        # Los golpes deben caer donde dice el factor: k * period / rate
+        env = onset_envelope(out, sr)
+        hop = onset_hop(sr)
+        expected = [int(k * period / rate * sr / hop) for k in range(5, int(28.0 / period))]
+        errors = []
+        for ms in expected:
+            lo, hi = max(0, ms - 40), min(env.size, ms + 40)
+            errors.append(abs(lo + int(np.argmax(env[lo:hi])) - ms))
+        self.assertLess(max(errors), 4, "el time-stretch desplaza los golpes")
+
+    def test_drum_roll_cut_loops_drums_and_cuts_bass(self) -> None:
+        sr = 8000
+        bar = sr * 2  # 120 BPM
+        n = bar * 8
+        rng = np.random.default_rng(5)
+        drums_a = np.zeros((2, n), dtype=np.float32)
+        drums_a[:, :bar] = rng.normal(0, 0.2, (2, bar)).astype(np.float32)
+        drums_a[:, bar:] = 0.9  # si el loop no se usara, se oiría esto
+        stems_a = {
+            "drums": drums_a,
+            "bass": np.ones((2, n), dtype=np.float32) * 0.5,
+            "vocals": np.zeros((2, n), dtype=np.float32),
+            "other": np.zeros((2, n), dtype=np.float32),
+        }
+        stems_b = {k: np.ones((2, n), dtype=np.float32) * 0.1 for k in stems_a}
+        out = render_transition_window(stems_a, stems_b, sr, TransitionStrategy.DRUM_ROLL_CUT, bar)
+
+        # Compases 2 y 3: el mismo compás de batería de A, sin bajo ni la batería real.
+        inner = slice(200, bar - 200)
+        np.testing.assert_allclose(out[:, bar:2 * bar][:, inner], drums_a[:, inner], atol=1e-6)
+        np.testing.assert_allclose(out[:, 2 * bar:3 * bar][:, inner], drums_a[:, inner], atol=1e-6)
+        # Redoble: la segunda mitad del compás 4 repite el primer medio beat.
+        half = bar // 8
+        roll_start = 3 * bar + bar // 2
+        np.testing.assert_allclose(
+            out[:, roll_start + 100:roll_start + half - 200],
+            out[:, roll_start + half + 100:roll_start + 2 * half - 200],
+            atol=1e-6,
+        )
+        # B entra de golpe con sus 4 stems.
+        np.testing.assert_allclose(out[:, 4 * bar:], 0.4, atol=1e-6)
+
+    def test_build_drum_loop_has_no_clicks_at_seams(self) -> None:
+        from src.transitions import build_drum_loop
+
+        bar = np.ones((2, 1600), dtype=np.float32) * 0.5
+        loop = build_drum_loop(bar, 4)
+        self.assertEqual(loop.shape, (2, 6400))
+        self.assertLess(float(np.max(np.abs(np.diff(loop, axis=1)))), 0.05)
 
 
 if __name__ == "__main__":

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
+import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -121,10 +123,107 @@ class TestCLI(unittest.TestCase):
                     tracks_count=2,
                     transitions=[],
                 )
-                rc = main(["--db", str(db_path), "build-mix", str(out_wav)])
+                report = root / "quality.json"
+                with redirect_stdout(io.StringIO()):
+                    rc = main(
+                        [
+                            "--db", str(db_path), "build-mix", str(out_wav),
+                            "--quality-report", str(report),
+                        ]
+                    )
 
             self.assertEqual(rc, 0)
             mock_render.assert_called_once()
+            data = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(data["transitions"], [])
+
+    def test_build_mix_transition_bars_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            out_wav = root / "set.wav"
+
+            with patch("src.main.StemMixer") as mock_mixer:
+                mock_mixer.return_value.render_mix.return_value = MixRenderResult(
+                    output_path=out_wav,
+                    sample_rate=44100,
+                    duration_sec=200.0,
+                    tracks_count=2,
+                    transitions=[],
+                )
+                rc = main(
+                    ["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "8"]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_mixer.call_args.kwargs["transition_bars"], 8)
+            self.assertFalse(mock_mixer.call_args.kwargs["brain_decides"])
+
+            with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                main(["--db", str(db_path), "build-mix", str(out_wav), "--transition-bars", "5"])
+
+    def test_refine_bpm_updates_quantized_tempo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            track = db.list_tracks()[0]
+            grid = [round(i * 60.0 / 101.0, 4) for i in range(200)]
+            db.upsert_track(dataclasses.replace(track, bpm=99.38, beat_grid=grid))
+
+            with redirect_stdout(io.StringIO()):
+                rc = main(["--db", str(db_path), "refine-bpm"])
+            self.assertEqual(rc, 0)
+            self.assertAlmostEqual(DatabaseManager(db_path).list_tracks()[0].bpm, 101.0, delta=0.02)
+
+    def test_set_bpm_reanalyzes_with_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "Artista - Tema.wav")
+            _seed_track_with_stems(db, root, "Otra.wav")
+            track = next(t for t in db.list_tracks() if t.file_name.startswith("Artista"))
+            fixed = dataclasses.replace(track, bpm=134.07)
+            with patch("src.main.AudioAnalyzer.analyze_file", return_value=fixed) as analyze:
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = main(["--db", str(db_path), "set-bpm", "artista", "134"])
+            self.assertEqual(rc, 0)
+            analyze.assert_called_once_with(track.file_path, force=True, bpm_hint=134.0)
+            self.assertIn("124.00 -> 134.07", out.getvalue())
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-bpm", ".wav", "134"]), 1)
+                self.assertEqual(main(["--db", str(db_path), "set-bpm", "Otra", "400"]), 1)
+
+    def test_train_brain_command_measures_and_reports(self) -> None:
+        from src.brain_training import RealTrainingReport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            report = RealTrainingReport(12, 5, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
+            with ExitStack() as stack:
+                col = stack.enter_context(
+                    patch("src.brain_training.collect_samples", return_value=[object()] * 12)
+                )
+                fit = stack.enter_context(
+                    patch("src.brain_training.train_on_real", return_value=report)
+                )
+                stack.enter_context(patch("src.dj_brain.DJBrainService"))
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 0)
+            col.assert_called_once()
+            fit.assert_called_once()
+            self.assertIn("VALIDADA", out.getvalue())
 
 
 if __name__ == "__main__":

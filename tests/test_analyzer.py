@@ -19,6 +19,7 @@ from src.analyzer import (
     estimate_key_from_chroma,
     estimate_vocal_presence,
     normalize_bpm,
+    refine_bpm_from_beats,
 )
 from src.db import DatabaseManager, TrackMetadata
 
@@ -51,6 +52,20 @@ class TestAnalyzerHelpers(unittest.TestCase):
         key_min, cam_min = estimate_key_from_chroma(chroma_a_min)
         self.assertEqual(key_min, "A minor")
         self.assertEqual(cam_min, "8A")
+
+    def test_refine_bpm_from_beats_beats_librosa_quantization(self) -> None:
+        rng = np.random.default_rng(3)
+        period = 60.0 / 101.0
+        beats = np.arange(400) * period + 0.37
+        # Cuantizado a tramas de 512 muestras a 22050 Hz, como devuelve librosa
+        hop = 512 / 22050
+        quantized = np.round((beats + rng.normal(0, 0.004, beats.size)) / hop) * hop
+        # Beats perdidos: el ajuste debe seguir numerándolos bien
+        quantized = np.delete(quantized, [50, 51, 200, 333])
+        refined = refine_bpm_from_beats(quantized)
+        assert refined is not None
+        self.assertAlmostEqual(refined, 101.0, delta=0.05)
+        self.assertIsNone(refine_bpm_from_beats([0.0, 0.5, 1.0]))
 
     def test_normalize_bpm_bounds(self) -> None:
         self.assertEqual(normalize_bpm(95.0), 95.0)
@@ -140,6 +155,28 @@ class TestAnalyzerHelpers(unittest.TestCase):
             self.assertEqual(summary.analyzed, 1)
             self.assertEqual(summary.failed, 0)
             mock_analyze.assert_called_once_with(song_new.resolve(), force=False)
+
+    def test_bpm_hint_reanalysis_keeps_track_id(self) -> None:
+        import soundfile as sf
+
+        from src.analyzer import AudioAnalyzer
+
+        sr = 22050
+        bpm = 134.0
+        t = np.arange(int(sr * 40)) / sr
+        phase = (t % (60.0 / bpm)) / (60.0 / bpm)
+        clicks = (np.sin(2 * np.pi * 60.0 * t) * np.exp(-phase * 40.0) * 0.8).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "click.wav"
+            sf.write(str(path), clicks, sr)
+            db = DatabaseManager(root / "lib.db")
+            analyzer = AudioAnalyzer(db)
+            first = analyzer.analyze_file(path)
+            hinted = analyzer.analyze_file(path, force=True, bpm_hint=bpm)
+            self.assertEqual(hinted.id, first.id)
+            self.assertAlmostEqual(hinted.bpm, bpm, delta=1.0)
+            self.assertEqual(len(db.list_tracks()), 1)
 
 
 if __name__ == "__main__":

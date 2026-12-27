@@ -1,4 +1,4 @@
-"""Pruebas unitarias para helpers de la interfaz gráfica (`src/gui.py`)."""
+"""Pruebas unitarias para helpers de la interfaz gráfica (`src/gui_helpers.py`)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from src.db import DatabaseManager, TrackMetadata
-from src.gui import (
+from src.gui_helpers import (
     find_active_segment,
     find_next_transition_time,
     format_mmss,
