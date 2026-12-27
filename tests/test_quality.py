@@ -42,6 +42,29 @@ class TestQuality(unittest.TestCase):
         self.assertAlmostEqual(offset, 60.0, delta=3.0)
         self.assertIsNone(beat_offset_ms(np.zeros((2, 8000)), a, SR, 120.0))
 
+    def test_beat_offset_follows_kicks_not_hihat_pattern(self) -> None:
+        """Mismos bombos y hi-hats en otro sitio: la fase la marcan los bombos."""
+        seconds, beat = 8.0, 0.5
+        t = np.arange(int(SR * seconds)) / SR
+
+        def kit(hat_offset_beats: float, kick_delay_s: float = 0.0) -> np.ndarray:
+            kick_phase = ((t - kick_delay_s) % beat) / beat
+            kick = np.sin(2 * np.pi * 55.0 * t) * np.exp(-kick_phase * 25.0) * 0.6
+            hat_phase = ((t - hat_offset_beats * beat) % beat) / beat
+            noise = np.random.default_rng(0).normal(0.0, 1.0, t.size)
+            hats = noise * np.exp(-hat_phase * 80.0) * 0.9
+            mono = (kick + hats).astype(np.float32)
+            return np.stack([mono, mono])
+
+        a = kit(hat_offset_beats=0.5)  # hi-hats a contratiempo
+        b = kit(hat_offset_beats=0.0)  # hi-hats en el tiempo, mismos bombos
+        offset = beat_offset_ms(a, b, SR, 120.0)
+        assert offset is not None
+        self.assertLess(offset, 5.0)
+        shifted = beat_offset_ms(a, kit(0.0, kick_delay_s=0.04), SR, 120.0)
+        assert shifted is not None
+        self.assertAlmostEqual(shifted, 40.0, delta=5.0)
+
     def test_clean_transition_has_no_warnings(self) -> None:
         body = _tone(2.0, 440.0, 0.2)
         drums = _clicks(2.0, 120.0)
