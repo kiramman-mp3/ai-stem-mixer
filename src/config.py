@@ -14,6 +14,8 @@ ANALYSIS_SAMPLE_RATE: int = 22050
 MIN_BPM: float = 70.0
 MAX_BPM: float = 165.0
 BEATS_PER_BAR: int = 4
+# Diferencia máxima de tempo que se corrige con time-stretch (6%, como pide la guía).
+BEATMATCH_TOLERANCE: float = 0.06
 DEFAULT_INTRO_BARS: int = 16
 MAX_INTRO_BARS: int = 32
 DEFAULT_OUTRO_BARS: int = 16

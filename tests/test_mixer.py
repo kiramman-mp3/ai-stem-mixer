@@ -168,6 +168,31 @@ class TestMixer(unittest.TestCase):
             TransitionStrategy.DRUM_ROLL_CUT,
         )
 
+        # Tempo imposible de cuadrar aunque la tonalidad encaje: nunca bass_swap desfasado
+        harmonic_far_bpm = TransitionEdge(1, 2, 20.0, 0.13, False, 0.0, True)
+        t_b_far = _track(2, bpm=140.0, v_in=0.1)
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b_far, harmonic_far_bpm),
+            TransitionStrategy.DRUM_ROLL_CUT,
+        )
+        self.assertEqual(
+            choose_transition_strategy(t_a, t_b_far, None),
+            TransitionStrategy.DRUM_ROLL_CUT,
+        )
+
+    def test_unmatchable_tempo_overrides_user_strategy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root, bpms=(120.0, 140.0))
+            with self.assertLogs("src.mixer", level="WARNING"):
+                res = StemMixer(db).render_mix(
+                    steps,
+                    root / "set.wav",
+                    strategy_overrides={("h_1", "h_2"): TransitionStrategy.BASS_SWAP},
+                )
+            self.assertEqual(res.transitions[0].strategy, TransitionStrategy.DRUM_ROLL_CUT)
+            self.assertEqual(res.transitions[0].stretch_rate, 1.0)
+
     def test_soft_limit_master_prevents_clipping(self) -> None:
         sr = 44100
         loud = np.ones((2, 2048), dtype=np.float32) * 2.5
