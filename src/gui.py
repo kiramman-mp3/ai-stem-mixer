@@ -1083,7 +1083,7 @@ class StemMixerGUI:
             "dj_params": self._brain.param_count,
             "dj_activations": last.layer_activations if last else [0.35] * 7,
             "dj_probs": last.probabilities if last else {},
-            "dj_reward": last.predicted_reward if last else None,
+            "dj_trained": self._brain.is_trained,
         }
 
     def _poll_ui_loop(self) -> None:
@@ -1103,6 +1103,12 @@ class StemMixerGUI:
                 self.nn_progress.stop()
                 result, peaks, play_after = payload
                 self._log(f"[Exportado] {result.output_path.name} ({result.duration_sec:.1f}s)")
+                for dec in result.transitions:
+                    if dec.brain_suggestion and dec.brain_suggestion != dec.strategy.value:
+                        self._log(
+                            f"[DeepDJNet] {dec.from_track} -> {dec.to_track}: reglas eligieron "
+                            f"{dec.strategy.value}, la red sugería {dec.brain_suggestion}"
+                        )
                 self._refresh_library_and_nn(keep_order=True)
                 if play_after:
                     self._start_playback(result, peaks)

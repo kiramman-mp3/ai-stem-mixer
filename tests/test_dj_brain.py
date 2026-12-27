@@ -26,13 +26,12 @@ class TestDJBrain(unittest.TestCase):
 
         seq = torch.randn(2, 16, 4)
         ctx = torch.randn(2, 20)
-        logits, params, rew, acts = net(seq, ctx)
+        logits, params, acts = net(seq, ctx)
         self.assertEqual(logits.shape, (2, len(STRATEGY_ORDER)))
         self.assertEqual(params.shape, (2, 3))
-        self.assertEqual(rew.shape, (2,))
         self.assertEqual(len(acts), 7)
 
-        (logits.sum() + params.sum() + rew.sum()).backward()
+        (logits.sum() + params.sum()).backward()
         for p in net.parameters():
             self.assertIsNotNone(p.grad)
             assert p.grad is not None
@@ -72,11 +71,31 @@ class TestDJBrain(unittest.TestCase):
                 bass_b_ratio=0.5,
                 rms_ratio_b_to_a=1.0,
             )
+            self.assertTrue(reloaded.is_trained)
             pred = reloaded.predict(mat_a, mat_b, ctx)
+            assert pred is not None
             self.assertIn(pred.strategy_name, STRATEGY_ORDER)
             self.assertAlmostEqual(sum(pred.probabilities.values()), 1.0, places=2)
             self.assertTrue(0.40 <= pred.swap_point <= 0.80)
             self.assertTrue(0.20 <= pred.ducking_depth <= 0.75)
+
+    def test_untrained_brain_never_trains_on_predict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "dj_brain.pt"
+            service = DJBrainService(weights_path=weights)
+            self.assertFalse(service.is_trained)
+            mat = np.zeros((8, 4), dtype=np.float32)
+            self.assertIsNone(service.predict(mat, mat, np.zeros(20, dtype=np.float32)))
+            self.assertFalse(weights.exists())
+
+    def test_loads_legacy_checkpoint_with_reward_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "dj_brain.pt"
+            state = DeepDJTransitionNet().state_dict()
+            state["reward_head.weight"] = torch.zeros(1, 256)
+            state["reward_head.bias"] = torch.zeros(1)
+            torch.save(state, weights)
+            self.assertTrue(DJBrainService(weights_path=weights).is_trained)
 
     def test_verify_neural_networks_dj_net_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -37,7 +37,8 @@ class TransitionDecision:
     strategy: TransitionStrategy
     stretch_rate: float
     transition_bars: int
-    predicted_reward: float | None = None
+    # Estrategia que sugiere DeepDJTransitionNet (solo informativa; no altera el audio).
+    brain_suggestion: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1093,6 +1094,54 @@ class StemMixer:
             stems = {name: (audio * gain).astype(np.float32) for name, audio in stems.items()}
         return stems, body_audio, sr
 
+    def _brain_suggestion(
+        self,
+        track_a: TrackMetadata,
+        track_b: TrackMetadata,
+        step_b: SequencedStep,
+        probe_a: dict[str, np.ndarray],
+        probe_b: dict[str, np.ndarray],
+        vox_a_rms: float,
+        vox_b_rms: float,
+        full_a_rms: float,
+        full_b_rms: float,
+        prev_strategy: TransitionStrategy | None,
+    ) -> str | None:
+        """Pide a la red su sugerencia; devuelve None si no hay red o no está entrenada."""
+        if self.brain is None:
+            return None
+        from src.dj_brain import build_context_vector, extract_stem_energy_matrix
+
+        edge = step_b.incoming_edge
+        ctx_vec = build_context_vector(
+            bpm_a=track_a.bpm,
+            bpm_b=track_b.bpm,
+            beatmatch_rate=compute_beatmatch_rate(track_a.bpm, track_b.bpm),
+            can_beatmatch=is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06),
+            camelot_dist=0.0 if edge is None else edge.camelot_distance,
+            harmonic_ok=True if edge is None else edge.harmonic_compatible,
+            energy_a=compute_energy_level(track_a.rms_energy),
+            energy_b=compute_energy_level(track_b.rms_energy),
+            vox_a_ratio=vox_a_rms / full_a_rms,
+            vox_b_ratio=vox_b_rms / full_b_rms,
+            drums_a_ratio=stem_rms(probe_a["drums"]) / full_a_rms,
+            drums_b_ratio=stem_rms(probe_b["drums"]) / full_b_rms,
+            bass_a_ratio=stem_rms(probe_a["bass"]) / full_a_rms,
+            bass_b_ratio=stem_rms(probe_b["bass"]) / full_b_rms,
+            rms_ratio_b_to_a=track_b.rms_energy / max(track_a.rms_energy, 1e-6),
+            prev_strategy=None if prev_strategy is None else prev_strategy.value,
+        )
+        try:
+            pred = self.brain.predict(
+                extract_stem_energy_matrix(probe_a),
+                extract_stem_energy_matrix(probe_b),
+                ctx_vec,
+            )
+        except Exception as exc:  # la sugerencia nunca debe romper un render
+            logger.warning("DeepDJTransitionNet no pudo sugerir estrategia: %s", exc)
+            return None
+        return None if pred is None else pred.strategy_name
+
     def _compute_pair_transition(
         self,
         step_a: SequencedStep,
@@ -1131,47 +1180,9 @@ class StemMixer:
         swap_ratio: float | None = None
         duck_depth = 0.55
         filt_intensity = 1.0
-        predicted_reward: float | None = None
 
-        if self.brain is not None:
-            from src.dj_brain import build_context_vector, extract_stem_energy_matrix
-
-            edge = step_b.incoming_edge
-            can_bm = is_beatmatchable(track_a.bpm, track_b.bpm, tolerance=0.06)
-            bm_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
-            ctx_vec = build_context_vector(
-                bpm_a=track_a.bpm,
-                bpm_b=track_b.bpm,
-                beatmatch_rate=bm_rate,
-                can_beatmatch=can_bm,
-                camelot_dist=0.0 if edge is None else edge.camelot_distance,
-                harmonic_ok=True if edge is None else edge.harmonic_compatible,
-                energy_a=compute_energy_level(track_a.rms_energy),
-                energy_b=compute_energy_level(track_b.rms_energy),
-                vox_a_ratio=vox_a_rms / full_a_rms,
-                vox_b_ratio=vox_b_rms / full_b_rms,
-                drums_a_ratio=stem_rms(probe_a["drums"]) / full_a_rms,
-                drums_b_ratio=stem_rms(probe_b["drums"]) / full_b_rms,
-                bass_a_ratio=stem_rms(probe_a["bass"]) / full_a_rms,
-                bass_b_ratio=stem_rms(probe_b["bass"]) / full_b_rms,
-                rms_ratio_b_to_a=track_b.rms_energy / max(track_a.rms_energy, 1e-6),
-                prev_strategy=None if prev_strategy is None else prev_strategy.value,
-            )
-            pred = self.brain.predict(
-                extract_stem_energy_matrix(probe_a),
-                extract_stem_energy_matrix(probe_b),
-                ctx_vec,
-            )
-            swap_ratio = pred.swap_point
-            duck_depth = pred.ducking_depth
-            filt_intensity = pred.filter_intensity
-            predicted_reward = pred.predicted_reward
-            strategy = (
-                strategy_override
-                if strategy_override is not None
-                else TransitionStrategy(pred.strategy_name)
-            )
-        elif strategy_override is not None:
+        # Las reglas deciden siempre, igual en la CLI y en la GUI.
+        if strategy_override is not None:
             strategy = strategy_override
         else:
             strategy = choose_transition_strategy(
@@ -1184,6 +1195,11 @@ class StemMixer:
                 full_b_rms=full_b_rms,
                 prev_strategy=prev_strategy,
             )
+
+        brain_suggestion = self._brain_suggestion(
+            track_a, track_b, step_b, probe_a, probe_b,
+            vox_a_rms, vox_b_rms, full_a_rms, full_b_rms, prev_strategy,
+        )
 
         stretch_rate = compute_beatmatch_rate(track_a.bpm, track_b.bpm)
         if strategy == TransitionStrategy.DRUM_ROLL_CUT or abs(stretch_rate - 1.0) > 0.06:
@@ -1273,7 +1289,7 @@ class StemMixer:
             strategy=strategy,
             stretch_rate=stretch_rate,
             transition_bars=trans_bars,
-            predicted_reward=predicted_reward,
+            brain_suggestion=brain_suggestion,
         )
         return outro_start_idx, transition_audio, ramp_audio, next_offset, decision
 
