@@ -38,17 +38,31 @@ Para usuarios con bibliotecas locales de música en `MP3`, `FLAC` o `WAV`, estud
 
 ---
 
+## 📸 Capturas
+
+| | |
+| :---: | :---: |
+| <img width="420" src="docs/capturas/estudio-principal.png" alt="Ventana principal"> | <img width="420" src="docs/capturas/monitor-red-neuronal.png" alt="Monitor de redes neuronales"> |
+| <sub>Estudio principal: decks, waveform con las transiciones resaltadas, playlist secuenciada y registro con el desfase medido de cada cruce.</sub> | <sub>Monitor: arquitectura de Demucs, sugerencia de `DeepDJTransitionNet`, uso de CPU/RAM/GPU y VU por stem.</sub> |
+
+Capturas generadas con una biblioteca sintética de ejemplo (`Demo Artist`, `Sample Band`), sin datos reales.
+
+---
+
 ## ✨ Características
 
 * **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats*, límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
 * **Separación de stems con caché por hash**: ejecuta `htdemucs` en lote con normalización conjunta para preservar el balance original y omite pistas ya procesadas.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
+* **Beatmatching medido sobre el audio**: dentro de cada ventana de cruce se busca el factor de tempo (±0,8 %) y la fase (±medio beat) que alinean las baterías de A y B, y se estira con el motor R2 de Rubber Band, que respeta la temporización. Las transiciones de 16 compases de la biblioteca de prueba quedan en 1-3 ms de desfase.
 * **Cinco estrategias de transición por stems**: unas reglas explícitas, iguales en la CLI y en la GUI, seleccionan y ejecutan `bass_swap`, `acapella_out`, `stem_swap`, `filter_sweep` o `drum_roll_cut`, aplicando *Hot Cues* en momentos destacados, filtros Butterworth continuos sin clics (`scipy.signal.sosfilt`), *ducking* vocal reactivo y excepción armónica.
 * **Transiciones de longitud configurable**: 4, 8, 16 o 32 compases (`--transition-bars` o el selector de la GUI); por defecto 16, con el intercambio de bajo en el golpe del compás 17.
 * **Métricas objetivas de calidad**: cada transición se mide sobre el audio real y los avisos se muestran en la CLI, en la GUI y opcionalmente en un informe JSON (`--quality-report`).
 * **Calidad de estudio y bajo consumo de RAM**: calibra las ganancias de los stems contra el archivo original (`fit_stem_gains` cacheado en `SQLite`), reproduce el maestro original en los cuerpos y escribe el archivo final en streaming procesando solo 2 pistas simultáneamente.
 * **Consola gráfica DJ en Tkinter**: muestra portadas embebidas (`FLAC`/`MP3`) en doble deck, waveform interactivo con bloques de transición resaltados, `Play/Pause`, control de volumen, reordenamiento manual de playlist, override de estrategia y previsualización rápida de un cruce.
-* **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`, que es solo informativa.
+* **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`.
+* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet`) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio.
+* **Exportación a Rekordbox**: BPM, rejilla, tonalidad, cuatro Hot Cues (intro, mix in, mix out, outro) y la playlist ordenada en un XML importable.
 * **Limpieza de archivos regenerables**: las previsualizaciones de la GUI van a una carpeta temporal que se vacía al cerrar, y `clean` borra las antiguas y los stems huérfanos.
 
 ---
@@ -100,6 +114,7 @@ DJ/
 ├── requirements-dev.txt     # Dependencias de desarrollo (flake8, pytest)
 ├── README.md                # Documentación del proyecto
 ├── roadmap.md               # Pendientes detallados y su motivo
+├── docs/capturas/           # Capturas de la GUI con biblioteca sintética
 ├── src/
 │   ├── __init__.py          # Versión del paquete
 │   ├── config.py            # Rutas, constantes DSP y parámetros de Demucs
@@ -112,9 +127,11 @@ DJ/
 │   ├── cues.py              # Hot Cues de entrada/salida y alineación de fase
 │   ├── dsp.py               # Time-stretch, filtros, fades, eco y limitador
 │   ├── quality.py           # Métricas objetivas de cada transición
-│   ├── dj_brain.py          # DeepDJTransitionNet (PyTorch): sugerencia informativa
+│   ├── dj_brain.py          # DeepDJTransitionNet (PyTorch) y su validación
+│   ├── brain_training.py    # Entrenamiento con transiciones reales medidas
+│   ├── rekordbox.py         # Exportación a Rekordbox XML
 │   ├── housekeeping.py      # Previsualizaciones temporales y limpieza
-│   ├── main.py              # Módulo 5: CLI (scan, build-mix, refine-bpm, clean, status, gui)
+│   ├── main.py              # Módulo 5: CLI (scan, build-mix, train-brain, export-rekordbox...)
 │   ├── player.py            # Reproductor streaming sounddevice (Play/Pause/Seek/Vol)
 │   ├── artwork.py           # Extractor de portadas FLAC/MP3 y vinilo fallback
 │   ├── gui.py               # Interfaz gráfica: estado, eventos, render y reproducción
@@ -126,12 +143,14 @@ DJ/
     ├── test_analyzer.py     # Pruebas unitarias de análisis DSP y Camelot
     ├── test_artwork.py      # Pruebas de extracción de portadas y fallback
     ├── test_db.py           # Pruebas de persistencia SQLite y caché de ganancias
+    ├── test_brain_training.py # Pruebas del entrenamiento con datos reales y su validación
     ├── test_dj_brain.py     # Pruebas de arquitectura, gradientes y verificación IA
     ├── test_gui.py          # Pruebas de helpers de GUI, timeline y VU reales
     ├── test_housekeeping.py # Pruebas de limpieza y del comando clean
     ├── test_main.py         # Pruebas de subcomandos CLI
     ├── test_mixer.py        # Pruebas DSP, 5 estrategias y render end-to-end
     ├── test_quality.py      # Pruebas de métricas de calidad
+    ├── test_rekordbox.py    # Pruebas de la exportación a Rekordbox XML
     ├── test_player.py       # Pruebas de streaming, seek, volumen y waveform
     ├── test_separator.py    # Pruebas de separación, caché y normalización conjunta
     └── test_sequencer.py    # Pruebas de Camelot, BPM y curva de energía
@@ -195,9 +214,12 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `python -m src.main build-mix <salida.wav> --transition-bars 8` | Usa transiciones de 8 compases (`4`, `8`, `16` o `32`; por defecto `16`). |
 | `python -m src.main build-mix <salida.wav> --quality-report calidad.json` | Guarda además las métricas en JSON para comparar versiones del motor. |
 | `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas a partir de su rejilla de beats. |
+| `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir la estrategia a la red, solo si `train-brain` la validó; si no, deciden las reglas. |
+| `python -m src.main train-brain --pairs 40` | Mide 40 pares reales, valida la red con validación cruzada y la guarda (`data/dj_brain.pt` y `data/dj_brain.json`). |
+| `python -m src.main export-rekordbox rekordbox.xml` | Exporta la biblioteca y la playlist ordenada a Rekordbox XML. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos que se pueden borrar; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica completa. |
-| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 61 pruebas unitarias y de integración (también con `pytest`). |
+| `python -m unittest discover -s tests -v` | Ejecuta la suite completa de 75 pruebas unitarias y de integración (también con `pytest`). |
 | `flake8 src tests` | Verifica el cumplimiento de estilo PEP 8 (`max-line-length = 100`). |
 
 ---
@@ -212,7 +234,7 @@ Desde la ventana puedes seleccionar tu carpeta de música, ejecutar `Analizar + 
 | `acapella_out` | Track A con voz dominante (`>= 34%`) y Track B con entrada más instrumental (`<= 28%`). | Mantiene la voz de A con eco sincronizado al BPM y *ducking* reactivo sobre melodía y voz de B. |
 | `stem_swap` | Ambas pistas con alta carga vocal (`>= 32%`) sin repetirse consecutivamente. | Cruce `equal-power` en baterías/melodías, intercambio limpio de graves al centro y separación de voces. |
 | `filter_sweep` | Subida marcada de energía hacia Track B (`rms_b > 1.12 * rms_a`). | Barrido paso-alto (`40 -> 1400 Hz`) sobre Track A mientras B entra sin graves hasta el golpe del *drop*. |
-| `drum_roll_cut` | Salto de BPM superior al `±6%`. Se aplica siempre en ese caso, aunque se haya forzado otra estrategia, para no solapar pistas desfasadas. | Echo-out limpio de 2 compases sincronizado al BPM (`3/4` de tiempo) con cola húmeda cayendo sobre el golpe 1 de B. |
+| `drum_roll_cut` | Salto de BPM superior al `±6%`. Se aplica siempre en ese caso, aunque se haya forzado otra estrategia, para no solapar pistas desfasadas. | Corta melodía, voz y bajo de A en el primer beat (con cola de eco), deja un loop de un compás de su batería durante 4 compases con redoble de corcheas en el último, y B entra de golpe. |
 
 ### Calidad de las transiciones (`src/quality.py`)
 
@@ -228,7 +250,9 @@ Cada transición se mide sobre el audio antes del limitador y frente a los cuerp
 
 ### DeepDJTransitionNet (`src/dj_brain.py`)
 
-La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que eligen las transiciones, así que solo puede imitarlas. Por eso es asesora: su sugerencia aparece en el monitor y en el registro de la GUI cuando no coincide con las reglas, pero nunca cambia el audio. No se entrena sola durante un render; se entrena con el botón `Entrenar DeepDJNet` del monitor.
+La red se entrena con transiciones reales: `train-brain` renderiza `bass_swap`, `stem_swap`, `acapella_out` y `filter_sweep` en pares de la biblioteca, puntúa cada render con las métricas de calidad y ajusta la cabeza de estrategia. Con validación cruzada se compara la estrategia que elige la red con la que eligen las reglas en pares que no vio; solo si la red gana se marca como validada en `data/dj_brain.json`, y solo entonces `--brain-decides` (o la casilla `La red decide` de la GUI) le deja elegir. Mientras tanto es asesora: su sugerencia aparece en el monitor y en el registro, pero no cambia el audio.
+
+Con 40 pares de la biblioteca de prueba la red puntúa 0,439, las reglas 0,438 y la mejor elección posible 0,497, así que hoy no está validada (ver `roadmap.md`).
 
 ### Persistencia en SQLite (`src/db.py`)
 
@@ -251,11 +275,14 @@ La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que
 - [x] Transiciones configurables (16 compases por defecto) y corte seco cuando el tempo no se puede cuadrar.
 - [x] BPM exacto a partir de la rejilla de beats y comando `refine-bpm`.
 - [x] Métricas objetivas de calidad por transición e informe JSON.
-- [ ] Beatmatching corregido con el audio: medir la deriva y la fase en la ventana y reajustar (ver `roadmap.md`).
-- [ ] `drum_roll_cut` con loop de batería de 4 compases, como describe la guía original.
-- [ ] Entrenar `DeepDJTransitionNet` con métricas de transiciones reales en lugar de datos sintéticos.
-- [ ] Exportación de cues en formato Rekordbox/Serato XML.
-- [ ] Capturas de pantalla en `docs/capturas/`.
+- [x] Beatmatching corregido con el audio (deriva y fase medidas en la ventana) y time-stretch sin deriva.
+- [x] `drum_roll_cut` con loop de batería de 4 compases y redoble, como describe la guía original.
+- [x] Entrenamiento de `DeepDJTransitionNet` con transiciones reales y validación antes de dejarla decidir.
+- [ ] Que la red supere a las reglas en validación cruzada (hoy empata: 0,439 frente a 0,438).
+- [ ] Corregir la fase en pares con ritmos muy distintos, donde las baterías quedan a ~176 ms.
+- [x] Exportación de cues y playlist a Rekordbox XML.
+- [x] Capturas de pantalla en `docs/capturas/`.
+- [ ] Exportación a Serato (exige escribir etiquetas dentro de los archivos de audio; ver `roadmap.md`).
 
 ---
 
@@ -263,7 +290,7 @@ La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 85 |
+| Johan Rodríguez | 110 |
 
 ---
 
