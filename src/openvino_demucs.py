@@ -19,6 +19,7 @@ más rápida que la CPU y devuelve stems con un error relativo del ~34 %.
 
 from __future__ import annotations
 
+import functools
 import logging
 import types
 from pathlib import Path
@@ -34,8 +35,12 @@ OPENVINO_DEVICES = {"openvino-gpu": "GPU", "openvino-cpu": "CPU"}
 OPENVINO_CACHE_DIR: Path = DATA_DIR / "openvino"
 
 
+@functools.lru_cache(maxsize=1)
 def openvino_devices_available() -> list[str]:
-    """Dispositivos de OpenVINO utilizables (p. ej. `['openvino-gpu', 'openvino-cpu']`)."""
+    """Dispositivos de OpenVINO utilizables (p. ej. `['openvino-gpu', 'openvino-cpu']`).
+
+    Se calcula una vez por proceso: preguntar a OpenVINO por el hardware es lento.
+    """
     try:
         import openvino as ov
     except ImportError:
