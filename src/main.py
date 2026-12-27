@@ -276,8 +276,10 @@ def handle_clean(args: argparse.Namespace, db: DatabaseManager) -> int:
     if args.dry_run:
         print(f"[clean] Se liberarían {total / 1e6:.1f} MB (--dry-run: no se borró nada).")
         return 0
-    freed = remove_targets(targets)
+    freed, skipped = remove_targets(targets)
     print(f"[clean] Liberados {freed / 1e6:.1f} MB.")
+    for path in skipped:
+        print(f"  ! No se pudo borrar {path} (¿está abierto en la GUI?).")
     return 0
 
 

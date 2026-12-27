@@ -48,9 +48,10 @@ def find_cleanup_targets(
     db: DatabaseManager,
     data_dir: Path,
     stems_cache_dir: Path,
-    preview_dir: Path = PREVIEW_DIR,
+    preview_dir: Path | None = None,
 ) -> list[CleanupTarget]:
     """Lista previsualizaciones y stems huérfanos. No borra nada."""
+    preview_dir = PREVIEW_DIR if preview_dir is None else preview_dir
     targets: list[CleanupTarget] = []
     for name in LEGACY_PREVIEW_FILES:
         path = data_dir / name
@@ -71,21 +72,32 @@ def find_cleanup_targets(
     return targets
 
 
-def remove_targets(targets: list[CleanupTarget]) -> int:
-    """Borra los objetivos y devuelve los bytes liberados."""
+def remove_targets(targets: list[CleanupTarget]) -> tuple[int, list[Path]]:
+    """Borra los objetivos; devuelve los bytes liberados y lo que no se pudo borrar.
+
+    En Windows un WAV que se está reproduciendo (por ejemplo, con la GUI abierta)
+    no se puede borrar: se omite en lugar de interrumpir la limpieza.
+    """
     freed = 0
+    skipped: list[Path] = []
     for target in targets:
-        if target.path.is_dir():
-            shutil.rmtree(target.path, ignore_errors=True)
+        try:
+            if target.path.is_dir():
+                shutil.rmtree(target.path, ignore_errors=True)
+            else:
+                target.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if target.path.exists():
+            skipped.append(target.path)
         else:
-            target.path.unlink(missing_ok=True)
-        if not target.path.exists():
             freed += target.size_bytes
-    return freed
+    return freed, skipped
 
 
-def clear_preview_dir(preview_dir: Path = PREVIEW_DIR) -> None:
+def clear_preview_dir(preview_dir: Path | None = None) -> None:
     """Vacía la carpeta temporal de previsualizaciones (se llama al cerrar la GUI)."""
+    preview_dir = PREVIEW_DIR if preview_dir is None else preview_dir
     if not preview_dir.is_dir():
         return
     for path in preview_dir.iterdir():
