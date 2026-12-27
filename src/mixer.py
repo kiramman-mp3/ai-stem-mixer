@@ -32,7 +32,7 @@ from src.cues import (
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
-    phase_lock_b_entry,
+    refine_beatmatch,
     snap_to_nearest_downbeat,
 )
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
@@ -78,7 +78,7 @@ __all__ = [
     "fit_stem_gains",
     "fit_transition_bars",
     "is_beatmatchable",
-    "phase_lock_b_entry",
+    "refine_beatmatch",
     "render_transition_window",
     "snap_to_nearest_downbeat",
     "soft_limit_master",
@@ -413,26 +413,24 @@ class StemMixer:
         trans_samples = bar_samples * trans_bars
         outro_start_idx = max(prev_offset, min(cue_out_a, a_len - trans_samples))
 
-        b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
         win_a = self._slice_stems(stems_a, outro_start_idx, outro_start_idx + trans_samples)
 
-        if abs(stretch_rate - 1.0) >= 1e-4:
-            pad_src = int(0.18 * master_sr)
-            pad_start = max(0, cue_in_b_raw - pad_src)
-            pad_end = min(b_len, cue_in_b_raw + b_src_samples + pad_src)
-            rel_cue_stretched = int(round((cue_in_b_raw - pad_start) / stretch_rate))
-            drums_b_stretched = time_stretch_stem(
-                stems_b["drums"][:, pad_start:pad_end], master_sr, stretch_rate
-            )
-            locked_rel = phase_lock_b_entry(
+        b_entry = cue_in_b_raw
+        if strategy != TransitionStrategy.DRUM_ROLL_CUT:
+            # Tempo y fase finos medidos sobre las baterías reales de la ventana.
+            b_entry, stretch_rate = refine_beatmatch(
                 win_a["drums"],
-                drums_b_stretched,
-                rel_cue_stretched,
+                stems_b["drums"],
+                cue_in_b_raw,
+                stretch_rate,
                 master_sr,
+                track_a.bpm,
             )
-            locked_src = pad_start + int(round(locked_rel * stretch_rate))
-            b_entry = max(0, min(b_len - b_src_samples, locked_src))
-            win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+
+        b_src_samples = max(16, int(round(trans_samples * stretch_rate)))
+        b_entry = max(0, min(b_entry, b_len - b_src_samples))
+        win_b_raw = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+        if abs(stretch_rate - 1.0) >= 1e-4:
             win_b_stretched = {
                 name: time_stretch_stem(audio, master_sr, stretch_rate)
                 for name, audio in win_b_raw.items()
@@ -440,15 +438,7 @@ class StemMixer:
             min_b_len = min(trans_samples, *(a.shape[1] for a in win_b_stretched.values()))
             win_b = {k: v[:, :min_b_len] for k, v in win_b_stretched.items()}
         else:
-            b_entry = phase_lock_b_entry(
-                win_a["drums"],
-                stems_b["drums"],
-                cue_in_b_raw,
-                master_sr,
-            )
-            if b_entry + b_src_samples > b_len:
-                b_entry = max(0, b_len - b_src_samples)
-            win_b = self._slice_stems(stems_b, b_entry, b_entry + b_src_samples)
+            win_b = win_b_raw
 
         harmonic_ok = (
             True

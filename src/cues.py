@@ -6,39 +6,70 @@ import numpy as np
 
 from src.db import TrackMetadata
 from src.dsp import stem_rms
+from src.quality import onset_envelope, onset_hop
 
 
-def phase_lock_b_entry(
+def refine_beatmatch(
     drums_a: np.ndarray,
     drums_b: np.ndarray,
     b_entry: int,
+    rate: float,
     sample_rate: int,
-    max_shift_ms: int = 160,
-) -> int:
-    """Sincroniza el bombo de B con el de A mediante correlación cruzada de envolvente."""
-    win_len = min(drums_a.shape[1], sample_rate * 4)
-    radius = int((max_shift_ms / 1000.0) * sample_rate)
-    if win_len < 512 or b_entry + win_len + radius >= drums_b.shape[1]:
-        return b_entry
+    bpm_a: float,
+    max_rate_dev: float = 0.008,
+    rate_step: float = 0.0005,
+) -> tuple[int, float]:
+    """Ajusta tempo y fase de B escuchando las baterías, no solo los BPM guardados.
 
-    step = max(1, sample_rate // 200)  # ~5 ms resolución
-    env_a = np.mean(np.abs(drums_a[:, :win_len]), axis=0)[::step]
-    start_b = max(0, b_entry - radius)
-    end_b = min(drums_b.shape[1], b_entry + win_len + radius)
-    env_b = np.mean(np.abs(drums_b[:, start_b:end_b]), axis=0)[::step]
-    if len(env_b) <= len(env_a):
-        return b_entry
+    `drums_a` es la batería de A en la ventana de cruce; `drums_b`, la batería
+    completa de B sin estirar, y `b_entry`, la entrada estimada en B. Prueba
+    factores de tiempo en `rate ± max_rate_dev` y desfases de hasta medio beat,
+    y se queda con la pareja que maximiza la correlación de ataques en toda la
+    ventana. Así se corrige la deriva (un BPM con un 0,3 % de error desfasa
+    decenas de ms en 16 compases) y la fase a la vez.
 
-    best_lag = 0
-    best_corr = -1.0
-    max_lags = len(env_b) - len(env_a)
-    for lag in range(max_lags + 1):
-        corr = float(np.dot(env_a, env_b[lag:lag + len(env_a)]))
-        if corr > best_corr:
-            best_corr = corr
-            best_lag = lag
+    La búsqueda usa envolventes de ~1 ms reescaladas por interpolación, que tienen
+    la misma temporización que el audio estirado y cuestan mucho menos que
+    estirar con Rubber Band cada candidato. Devuelve `(b_entry, rate)`; si no hay
+    ataques suficientes devuelve la entrada y el factor originales.
+    """
+    hop = onset_hop(sample_rate)
+    env_a = onset_envelope(drums_a, sample_rate)
+    n_a = env_a.size
+    if n_a < 64 or not np.any(env_a):
+        return b_entry, rate
 
-    return start_b + best_lag * step
+    half_beat = int(0.5 * 60.0 * sample_rate / max(bpm_a, 1.0) / hop)  # en tramas
+    max_rate = rate * (1.0 + max_rate_dev)
+    pad = int(half_beat * max_rate) + 2
+    src_start = max(0, b_entry - pad * hop)
+    src_end = min(drums_b.shape[1], b_entry + int((n_a + half_beat) * max_rate * hop) + pad * hop)
+    env_b = onset_envelope(drums_b[:, src_start:src_end], sample_rate)
+    if env_b.size < n_a // 2 or not np.any(env_b):
+        return b_entry, rate
+
+    base = (b_entry - src_start) / hop
+    src_frames = np.arange(env_b.size, dtype=np.float64)
+    out_frames = np.arange(-half_beat, n_a + half_beat, dtype=np.float64)
+    env_a_c = env_a - env_a.mean()
+    norm_a = float(np.linalg.norm(env_a_c)) or 1.0
+
+    best = (-np.inf, rate, 0)
+    steps = int(round(max_rate_dev / rate_step))
+    for k in range(-steps, steps + 1):
+        cand = rate * (1.0 + k * rate_step)
+        pos = base + out_frames * cand
+        stretched = np.interp(pos, src_frames, env_b, left=0.0, right=0.0)
+        # scores[j] = correlación con un retardo de (j - half_beat) tramas
+        scores = np.correlate(stretched, env_a_c, mode="valid")
+        j = int(np.argmax(scores))
+        score = float(scores[j]) / norm_a
+        if score > best[0]:
+            best = (score, cand, j - half_beat)
+
+    _score, best_rate, lag = best
+    new_entry = b_entry + int(round(lag * hop * best_rate))
+    return max(0, new_entry), round(float(best_rate), 6)
 
 
 def snap_to_nearest_downbeat(

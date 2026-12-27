@@ -26,7 +26,7 @@ from src.mixer import (
     find_highlight_cue_out,
     fit_stem_gains,
     fit_transition_bars,
-    phase_lock_b_entry,
+    refine_beatmatch,
     render_transition_window,
     soft_limit_master,
 )
@@ -282,13 +282,6 @@ class TestMixer(unittest.TestCase):
         self.assertGreaterEqual(cue_out, sr * 48)
         self.assertLessEqual(cue_out, sr * 68)
 
-        d_a = np.zeros((2, sr * 6), dtype=np.float32)
-        d_b = np.zeros((2, sr * 10), dtype=np.float32)
-        d_a[:, 0] = 0.9
-        d_b[:, sr * 2 + 40] = 0.9  # 40ms desplazado respecto a sr*2
-        locked = phase_lock_b_entry(d_a, d_b, sr * 2, sr, max_shift_ms=100)
-        self.assertAlmostEqual(locked, sr * 2 + 40, delta=10)
-
     def test_fit_stem_gains_recovers_original_balance(self) -> None:
         rng = np.random.default_rng(99)
         n = 4096
@@ -397,6 +390,64 @@ class TestMixer(unittest.TestCase):
         self.assertEqual(fit_transition_bars(16, bar, 10_000, 10_000), 16)
         self.assertEqual(fit_transition_bars(16, bar, 1_000, 10_000), 4)
         self.assertEqual(fit_transition_bars(32, bar, 10_000, 1_700), 8)
+
+    def test_refine_beatmatch_corrects_drift_and_phase(self) -> None:
+        from src.quality import beat_offset_ms
+
+        sr = 8000
+
+        def clicks(seconds: float, bpm: float, start_sec: float = 0.0) -> np.ndarray:
+            out = np.zeros((2, int(sr * seconds)), dtype=np.float32)
+            t = start_sec
+            while t < seconds - 0.01:
+                i = int(t * sr)
+                out[:, i:i + 40] = 0.8
+                t += 60.0 / bpm
+            return out
+
+        bars16 = 16 * 4 * 0.5  # 32 s a 120 BPM
+        drums_a = clicks(bars16, 120.0)
+        # B va de verdad a 120,5 BPM (los metadatos dirían 120) y su rejilla está
+        # desplazada respecto a la entrada estimada (10 s).
+        drums_b = clicks(60.0, 120.5, start_sec=0.07)
+        entry = sr * 10
+
+        def offset_after(entry_idx: int, rate: float) -> float:
+            n_src = int(drums_a.shape[1] * rate)
+            src = drums_b[:, entry_idx:entry_idx + n_src]
+            x_new = np.linspace(0.0, src.shape[1] - 1, drums_a.shape[1])
+            stretched = np.stack([np.interp(x_new, np.arange(src.shape[1]), ch) for ch in src])
+            last = drums_a.shape[1] - sr * 4
+            off = beat_offset_ms(drums_a[:, last:], stretched[:, last:], sr, 120.0)
+            assert off is not None
+            return off
+
+        self.assertGreater(offset_after(entry, 1.0), 40.0)
+        new_entry, new_rate = refine_beatmatch(drums_a, drums_b, entry, 1.0, sr, 120.0)
+        self.assertAlmostEqual(new_rate, 120.0 / 120.5, delta=0.0006)
+        self.assertLess(offset_after(new_entry, new_rate), 8.0)
+
+    def test_time_stretch_keeps_beat_timing(self) -> None:
+        from src.dsp import time_stretch_stem
+        from src.quality import onset_envelope, onset_hop
+
+        sr = 22050
+        src = np.zeros((2, sr * 30), dtype=np.float32)
+        period = 60.0 / 103.55
+        for k in range(int(29.5 / period)):
+            i = int(k * period * sr)
+            src[:, i:i + 100] = 0.8
+        rate = 0.9905
+        out = time_stretch_stem(src, sr, rate)
+        # Los golpes deben caer donde dice el factor: k * period / rate
+        env = onset_envelope(out, sr)
+        hop = onset_hop(sr)
+        expected = [int(k * period / rate * sr / hop) for k in range(5, int(28.0 / period))]
+        errors = []
+        for ms in expected:
+            lo, hi = max(0, ms - 40), min(env.size, ms + 40)
+            errors.append(abs(lo + int(np.argmax(env[lo:hi])) - ms))
+        self.assertLess(max(errors), 4, "el time-stretch desplaza los golpes")
 
 
 if __name__ == "__main__":
