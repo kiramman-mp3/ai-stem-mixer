@@ -1,0 +1,11 @@
+"""Paleta de colores compartida por la ventana principal y su maquetación."""
+
+BG_DARK = "#0f1117"
+BG_CARD = "#171b24"
+BG_ELEVATED = "#1f2533"
+FG_PRIMARY = "#f1f5f9"
+FG_MUTED = "#94a3b8"
+ACCENT_A = "#38bdf8"
+ACCENT_B = "#f472b6"
+ACCENT_NN = "#22c55e"
+ACCENT_WARN = "#f59e0b"

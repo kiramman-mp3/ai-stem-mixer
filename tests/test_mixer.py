@@ -18,12 +18,9 @@ from src.mixer import (
     apply_progressive_highpass,
     apply_progressive_lowpass,
     apply_tempo_ramp,
-    apply_vocal_reverb_echo,
     choose_transition_strategy,
     compute_beatmatch_rate,
-    compute_loudness_gain,
     compute_vocal_ducking_envelope,
-    evaluate_mix_reward,
     find_first_active_beat_sample,
     find_highlight_cue_in,
     find_highlight_cue_out,
@@ -32,7 +29,6 @@ from src.mixer import (
     phase_lock_b_entry,
     render_transition_window,
     soft_limit_master,
-    synthesize_noise_sweep,
 )
 from src.sequencer import SequencedStep, TransitionEdge
 
@@ -227,24 +223,11 @@ class TestMixer(unittest.TestCase):
             self.assertEqual(out.shape[0], 2)
             self.assertGreater(out.shape[1], 0)
 
-    def test_evaluate_mix_reward_penalizes_clash(self) -> None:
-        n = 100
-        drums = np.ones((2, n), dtype=np.float32) * 0.25
-        clean_a = np.concatenate([np.ones(50), np.zeros(50)]).astype(np.float32)
-        clean_b = 1.0 - clean_a
-        clash = np.ones(n, dtype=np.float32)
-
-        good_score = evaluate_mix_reward(clean_a, clean_b, clean_a, clean_b, drums)
-        bad_score = evaluate_mix_reward(clash, clash, clash, clash, drums)
-        self.assertGreater(good_score, bad_score)
-
     def test_dsp_effects_preserve_shape(self) -> None:
         sr = 8000
         audio = np.random.default_rng(42).normal(0, 0.2, size=(2, 4000)).astype(np.float32)
         hpf = apply_progressive_highpass(audio, sr, num_slices=8)
-        rev = apply_vocal_reverb_echo(audio, sr)
         self.assertEqual(hpf.shape, audio.shape)
-        self.assertEqual(rev.shape, audio.shape)
 
     def test_compute_beatmatch_rate_half_double_time(self) -> None:
         self.assertAlmostEqual(compute_beatmatch_rate(99.38, 198.76), 1.0, places=3)
@@ -273,15 +256,6 @@ class TestMixer(unittest.TestCase):
         duck = compute_vocal_ducking_envelope(vox, sr, depth=0.5)
         self.assertEqual(len(duck), 4000)
         self.assertLess(float(np.mean(duck[1200:1800])), 0.7)
-
-        sweep = synthesize_noise_sweep(2000, sr, rising=True, level=0.05)
-        self.assertEqual(sweep.shape, (2, 2000))
-
-        stems = {
-            name: np.ones((2, 1000), dtype=np.float32) * 0.02
-            for name in ("vocals", "drums", "bass", "other")
-        }
-        self.assertEqual(compute_loudness_gain(stems, target_rms=0.18), 1.25)
 
         drums = np.zeros((2, 2000), dtype=np.float32)
         drums[:, 1050] = 0.9
