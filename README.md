@@ -361,7 +361,7 @@ Puntuación media de `TransitionQuality.score` con validación cruzada de 5 part
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 145 |
+| Johan Rodríguez | 150 |
 
 ---
 
