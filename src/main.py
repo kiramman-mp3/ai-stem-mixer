@@ -70,8 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
     scan_cmd.add_argument(
         "--device",
         default=None,
-        choices=["cuda", "mps", "cpu"],
-        help="Dispositivo de cómputo para Demucs (por defecto: autodetección).",
+        choices=["cuda", "mps", "cpu", "openvino-gpu", "openvino-cpu"],
+        help=(
+            "Dispositivo de cómputo para Demucs (por defecto: autodetección). "
+            "openvino-gpu usa la GPU integrada Intel Arc."
+        ),
     )
 
     mix_cmd = subparsers.add_parser(
