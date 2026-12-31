@@ -88,11 +88,11 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 
 ## Estado
 
-- Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
+- Versión `1.0.1.0` (archivo `VERSION`), que se etiquetará `v1.0.1.0` al integrar en `main`. `src/__init__.py` sigue con `1.0.0` y la etiqueta `v1.0.0` es anterior a la regla de cuatro números.
+- 1.0.1.0: re-etiquetar archivos sin error, limitador con anticipación, secuenciador rápido, `clean` seguro, GUI y reproductor sin tocar Tk ni el disco desde hilos o el callback, error claro sin time-stretch, numeración de Serato según el set, parámetros de la red con validación propia y validación sin las canciones de cada par.
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
-- Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
+- Problemas conocidos:
   - Los tests de GUI (`test_gui_app.py`) fallan de forma intermitente en Windows (~1 de cada 15 ejecuciones con 3 tests; más con más tests): Tcl a veces no lee `init.tcl` al crear otra instancia de `Tk()` en el mismo proceso. Ya pasaba antes de 1.0.1.0; repetir la ejecución. Conviene no añadir más tests que creen ventanas `Tk()` nuevas.
   - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
-  - Textos desfasados: la ayuda de `--transition-bars` dice que `drum_roll_cut` dura 2 compases (son 4); `rekordbox.py` dice que no hay export a Serato.
 - Medición real (2026-12-31, 107 pares, 35 canciones, métricas v2): con pares al azar la red ganaba (0,476 frente a 0,456); sin las canciones de cada par pierde (0,450 frente a 0,456) y no queda validada. Los parámetros de la red mejoran `bass_swap` (+0,064) pero en las elecciones de la red solo ganan por 0,005: no se usan. El `dj_brain.json` antiguo no tiene `weights_sha256`, así que ya no cuenta como validado.
 - Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.
