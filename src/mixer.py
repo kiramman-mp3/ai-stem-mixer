@@ -26,6 +26,7 @@ from src.config import (
     BEATS_PER_BAR,
     DEFAULT_TRANSITION_BARS,
     DRUM_ROLL_CUT_BARS,
+    MASTER_CEILING_DB,
 )
 from src.cues import (
     align_beat_transient,
@@ -38,7 +39,7 @@ from src.cues import (
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.dsp import (
     _ensure_stereo,
-    _equal_power_fades,
+    _linear_fade,
     apply_progressive_highpass,
     apply_progressive_lowpass,
     apply_tempo_ramp,
@@ -46,6 +47,7 @@ from src.dsp import (
     compute_vocal_ducking_envelope,
     fit_stem_gains,
     is_beatmatchable,
+    limit_peaks,
     soft_limit_master,
     stem_rms,
     time_stretch_stem,
@@ -87,6 +89,12 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def _splice_fades(length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fundidos lineales complementarios (suman 1) para los micro-empalmes."""
+    fade_in = _linear_fade(length, 0.0, 1.0)
+    return 1.0 - fade_in, fade_in
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,7 +279,11 @@ class StemMixer:
         segments: list[np.ndarray],
         xfade_samples: int,
     ) -> np.ndarray:
-        """Une segmentos con un micro-crossfade (15ms) para eliminar clics en empalmes."""
+        """Une segmentos con un micro-crossfade lineal (15 ms) para evitar clics.
+
+        Lineal y no de potencia constante: los empalmes unen audio contiguo, y una
+        media ponderada nunca supera el mayor de los dos lados.
+        """
         if not segments:
             return np.zeros((2, 0), dtype=np.float32)
         if len(segments) == 1 or xfade_samples <= 1:
@@ -283,7 +295,7 @@ class StemMixer:
             if xf <= 1:
                 out = np.concatenate([out, seg], axis=1)
                 continue
-            fade_out, fade_in = _equal_power_fades(xf)
+            fade_out, fade_in = _splice_fades(xf)
             overlap = out[:, -xf:] * fade_out + seg[:, :xf] * fade_in
             out = np.concatenate([out[:, :-xf], overlap, seg[:, xf:]], axis=1)
         return out
@@ -670,6 +682,7 @@ class StemMixer:
         xfade_samples = max(1, int(0.015 * master_sr))
         pending_tail: np.ndarray | None = None
         master_peak = -180.0
+        limiter_db = 0.0
 
         with sf.SoundFile(
             str(out_path),
@@ -679,6 +692,12 @@ class StemMixer:
             subtype=subtype,
         ) as writer:
 
+            def emit(block: np.ndarray) -> None:
+                """Escribe en disco y mide el pico de lo que de verdad se escribe."""
+                nonlocal master_peak
+                master_peak = max(master_peak, peak_dbfs(block))
+                writer.write(block.T)
+
             def write_segment(
                 audio: np.ndarray,
                 t_a: TrackMetadata,
@@ -687,24 +706,27 @@ class StemMixer:
                 is_trans: bool = False,
                 source_start_sample: int = 0,
             ) -> None:
-                nonlocal cursor_samples, pending_tail, master_peak
+                nonlocal cursor_samples, pending_tail, limiter_db
                 seg_len = audio.shape[1]
                 if seg_len <= 0:
                     return
 
-                limited = soft_limit_master(audio, master_sr, ceiling_db=-1.0)
-                master_peak = max(master_peak, peak_dbfs(limited))
+                # El release del limitador continúa desde el segmento anterior.
+                limited, limiter_db = limit_peaks(
+                    audio, master_sr, ceiling_db=MASTER_CEILING_DB,
+                    initial_attenuation_db=limiter_db,
+                )
                 if pending_tail is not None:
                     xf = min(xfade_samples, pending_tail.shape[1], limited.shape[1] // 4)
                     if xf > 1:
-                        fade_out, fade_in = _equal_power_fades(xf)
+                        fade_out, fade_in = _splice_fades(xf)
                         overlap = pending_tail[:, -xf:] * fade_out + limited[:, :xf] * fade_in
                         if pending_tail.shape[1] > xf:
-                            writer.write(pending_tail[:, :-xf].T)
-                        writer.write(overlap.T)
+                            emit(pending_tail[:, :-xf])
+                        emit(overlap)
                         limited = limited[:, xf:]
                     else:
-                        writer.write(pending_tail.T)
+                        emit(pending_tail)
                     pending_tail = None
 
                 start_s = round(cursor_samples / float(master_sr), 3)
@@ -723,7 +745,7 @@ class StemMixer:
                 )
 
                 if limited.shape[1] > xfade_samples:
-                    writer.write(limited[:, :-xfade_samples].T)
+                    emit(limited[:, :-xfade_samples])
                     pending_tail = limited[:, -xfade_samples:]
                 else:
                     pending_tail = limited
@@ -803,7 +825,7 @@ class StemMixer:
                     )
 
             if pending_tail is not None and pending_tail.shape[1] > 0:
-                writer.write(pending_tail.T)
+                emit(pending_tail)
 
         duration_sec = round(cursor_samples / float(master_sr), 3)
         return MixRenderResult(
@@ -875,7 +897,7 @@ class StemMixer:
 
         raw_segments = [p[0] for p in parts if p[0].shape[1] > 0]
         full = self._concat_with_micro_xfade(raw_segments, max(1, int(0.015 * master_sr)))
-        mastered = soft_limit_master(full, master_sr, ceiling_db=-1.0)
+        mastered = soft_limit_master(full, master_sr, ceiling_db=MASTER_CEILING_DB)
 
         timeline: list[TimelineSegment] = []
         cursor = 0

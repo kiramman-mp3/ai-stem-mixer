@@ -21,6 +21,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.config import DATA_DIR, DEFAULT_DEMUCS_MODEL
+from src.quality import QUALITY_METRICS_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -413,12 +414,18 @@ class DJBrainService:
 
     @property
     def validated(self) -> bool:
-        """True si la red ganó a las reglas en pares reales que no vio al entrenar."""
+        """True si la red ganó a las reglas en pares reales que no vio al entrenar.
+
+        La validación solo vale con las métricas con que se midió: si cambió
+        `QUALITY_METRICS_VERSION`, hay que volver a ejecutar `train-brain`.
+        """
         if not self._is_trained or not self.metadata_path.is_file():
             return False
         try:
             meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return False
+        if meta.get("quality_metrics_version") != QUALITY_METRICS_VERSION:
             return False
         return bool(meta.get("validated", False))
 
