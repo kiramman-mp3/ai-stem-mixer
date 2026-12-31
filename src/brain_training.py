@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.config import BEATMATCH_TOLERANCE
+from src.config import ANALYSIS_VERSION, BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 from src.dsp import TimeStretchUnavailableError
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -84,6 +84,7 @@ class RealTrainingReport:
     validated: bool
     weights_path: str
     quality_metrics_version: int = QUALITY_METRICS_VERSION
+    analysis_version: int = ANALYSIS_VERSION
     params_pairs: int = 0
     params_score: float | None = None
     default_params_score: float | None = None
@@ -128,8 +129,15 @@ class RealTrainingReport:
 
 
 def pair_key(a: TrackMetadata, b: TrackMetadata, bars: int) -> str:
-    """Clave de caché de un par; incluye la versión de las métricas de calidad."""
-    return f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+    """Clave de caché de un par con las versiones de las métricas y del análisis.
+
+    Un análisis nuevo cambia compases y cues, y con ellos las transiciones
+    medidas: sus puntuaciones guardadas ya no valen.
+    """
+    return (
+        f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+        f":a{a.analysis_version}.{b.analysis_version}"
+    )
 
 
 def choose_pairs(

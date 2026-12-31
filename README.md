@@ -62,7 +62,7 @@ Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`
 
 ## ✨ Características
 
-* **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats*, límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
+* **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats* (el 1 de cada compás, estimado por los ataques de bombo y los cambios de armonía, no el primer beat detectado), límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
 * **Separación de stems con caché por hash**: ejecuta `htdemucs` en lote con normalización conjunta para preservar el balance original y omite pistas ya procesadas.
 * **Aceleración en GPU Intel con OpenVINO**: en equipos sin NVIDIA, `openvino-gpu` ejecuta la red de Demucs en la GPU integrada (Intel Arc) y deja el STFT en la CPU, porque OpenVINO no admite números complejos. En un Core Ultra 9 285H separa 40 s de audio en 2,4 s frente a 31,6 s en CPU, con stems equivalentes (43-56 dB de SNR frente a PyTorch). Se elige sola con `auto` si hay GPU Intel.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
@@ -163,7 +163,7 @@ ai-stem-mixer/
 │   ├── rekordbox.py         # Exportación a Rekordbox XML
 │   ├── serato.py            # Copias con cues y rejilla en etiquetas de Serato
 │   ├── housekeeping.py      # Previsualizaciones temporales y limpieza
-│   ├── main.py              # CLI (scan, build-mix, set-bpm, train-brain, export-*...)
+│   ├── main.py              # CLI (scan, build-mix, set-bpm, upgrade-analysis, train-brain, export-*...)
 │   ├── player.py            # Reproductor con hilo lector y búfer (Play/Pause/Seek)
 │   ├── artwork.py           # Portadas FLAC/MP3 y vinilo de reserva
 │   ├── settings.py          # Ajustes guardados entre sesiones (data/settings.json)
@@ -270,12 +270,13 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir a la red si `train-brain` la validó; si no, deciden las reglas. |
 | `python -m src.main set-bpm "All About That Bass" 134` | Vuelve a analizar una pista partiendo de ese BPM (errores 3:2 o 2:1); conserva sus stems. |
 | `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas. |
+| `python -m src.main upgrade-analysis` | Actualiza las pistas analizadas con una versión anterior del análisis (inicio de compás y frases) sin tocar BPM, rejilla ni stems. `scan` también lo hace con las pistas de la carpeta. |
 | `python -m src.main train-brain --pairs 40` | Mide pares reales, valida la red y la guarda en `data/dj_brain.pt` y `data/dj_brain.json`. |
 | `python -m src.main export-rekordbox rekordbox.xml` | Exporta biblioteca y orden a Rekordbox XML. |
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 130 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 143 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
 | `python -m scripts.measure_library data/medicion.json` | Mide las transiciones de la biblioteca; con `--compare antes.json` compara dos mediciones. |
 
@@ -346,7 +347,7 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 
 | Tabla | Propósito |
 | :--- | :--- |
-| `tracks` | Metadatos musicales, `file_hash` único, `beat_grid_json`, `downbeat_grid_json`, `phrase_boundaries_json`, `camelot_code` e intervalos Intro/Outro. |
+| `tracks` | Metadatos musicales, `file_hash` único, `beat_grid_json`, `downbeat_grid_json`, `phrase_boundaries_json`, `camelot_code`, intervalos Intro/Outro y `analysis_version`. |
 | `stems_cache` | Rutas a `vocals.wav`, `drums.wav`, `bass.wav`, `other.wav`, modelo utilizado y caché `stem_gains_json` para restaurar el balance original. |
 
 ---
@@ -361,6 +362,7 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 - [x] Reglas únicas para elegir transiciones en CLI y GUI.
 - [x] Transiciones configurables (16 compases por defecto) y corte seco cuando el tempo no se puede cuadrar.
 - [x] BPM exacto desde la rejilla de beats (`refine-bpm`) y corrección manual (`set-bpm`).
+- [x] Inicio de compás estimado por bombo y armonía, también en las rejillas de Rekordbox y Serato (`upgrade-analysis`).
 - [x] Métricas objetivas por transición e informe JSON.
 - [x] Beatmatching medido sobre el audio y fase alineada por bombos (de 176 a 24 ms en el peor par medido).
 - [x] `drum_roll_cut` con loop de batería de 4 compases y redoble.

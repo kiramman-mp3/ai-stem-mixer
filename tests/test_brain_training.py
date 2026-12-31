@@ -18,6 +18,7 @@ from src.brain_training import (
     compare_params,
     cross_validate,
     held_out_picks,
+    pair_key,
     train_on_real,
 )
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -166,7 +167,12 @@ class TestBrainTraining(unittest.TestCase):
             stale = dict(meta, quality_metrics_version=meta["quality_metrics_version"] - 1)
             service.metadata_path.write_text(json.dumps(stale), encoding="utf-8")
             self.assertFalse(service.validated)
+            # Ni una hecha con el análisis anterior (otros compases y cues).
+            old_analysis = dict(meta, analysis_version=meta["analysis_version"] - 1)
+            service.metadata_path.write_text(json.dumps(old_analysis), encoding="utf-8")
+            self.assertFalse(service.validated)
             service.metadata_path.write_text(json.dumps(meta), encoding="utf-8")
+            self.assertTrue(service.validated)
 
             # Reentrenar con datos sintéticos invalida el informe real.
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
@@ -274,6 +280,15 @@ class TestBrainTraining(unittest.TestCase):
             )
             service.begin_weights_change()
             self.assertFalse(service.validated)
+
+
+class TestPairKey(unittest.TestCase):
+    def test_key_changes_with_analysis_version(self) -> None:
+        a, b = _track(1), _track(2)
+        old = pair_key(a, b, 16)
+        newer = pair_key(dataclasses.replace(a, analysis_version=a.analysis_version + 1), b, 16)
+        self.assertNotEqual(old, newer)
+        self.assertTrue(old.startswith("h1:h2:16:"))
 
 
 if __name__ == "__main__":
