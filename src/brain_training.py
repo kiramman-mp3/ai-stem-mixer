@@ -62,6 +62,7 @@ class RealTrainingReport:
     oracle_score: float
     validated: bool
     weights_path: str
+    quality_metrics_version: int = QUALITY_METRICS_VERSION
 
     @property
     def summary(self) -> str:

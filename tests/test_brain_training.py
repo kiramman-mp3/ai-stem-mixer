@@ -97,6 +97,12 @@ class TestBrainTraining(unittest.TestCase):
             gated = StemMixer(None, brain=service, brain_decides=True)  # type: ignore[arg-type]
             self.assertTrue(gated.brain_decides)
 
+            # Una validación hecha con otras métricas de calidad ya no cuenta.
+            stale = dict(meta, quality_metrics_version=meta["quality_metrics_version"] - 1)
+            service.metadata_path.write_text(json.dumps(stale), encoding="utf-8")
+            self.assertFalse(service.validated)
+            service.metadata_path.write_text(json.dumps(meta), encoding="utf-8")
+
             # Reentrenar con datos sintéticos invalida el informe real.
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
             self.assertFalse(service.validated)
