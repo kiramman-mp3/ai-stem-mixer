@@ -10,6 +10,7 @@ medidas; si en pares no vistos elige mejor que las reglas queda `validated` y
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -387,6 +388,8 @@ class DJBrainService:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model = DeepDJTransitionNet().to(self.device)
         self._is_trained = False
+        # Huella de los pesos en memoria: el informe real solo vale para ellos.
+        self._fingerprint: str | None = None
         self.last_prediction: DJBrainPrediction | None = None
 
         if self.weights_path.is_file():
@@ -397,6 +400,7 @@ class DJBrainService:
                 self.model.load_state_dict(state)
                 self.model.eval()
                 self._is_trained = True
+                self._refresh_fingerprint()
             except Exception as exc:
                 logger.warning(
                     "No se pudo cargar %s (%s); la red queda sin entrenar.",
@@ -413,9 +417,28 @@ class DJBrainService:
         """Informe del último entrenamiento con transiciones reales (junto a los pesos)."""
         return self.weights_path.with_suffix(".json")
 
+    def weights_fingerprint(self) -> str:
+        """SHA-256 de los pesos que tiene cargados la red en memoria."""
+        digest = hashlib.sha256()
+        for name, tensor in sorted(self.model.state_dict().items()):
+            digest.update(name.encode("utf-8"))
+            digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+        return digest.hexdigest()
+
+    def _refresh_fingerprint(self) -> None:
+        self._fingerprint = self.weights_fingerprint()
+
+    def begin_weights_change(self) -> None:
+        """Marca que los pesos en memoria van a cambiar: hasta guardar el nuevo
+        informe, ningún informe en disco vale para ellos."""
+        self._fingerprint = None
+
     def _real_training_meta(self) -> dict[str, Any]:
-        """Informe real vigente, o {} si no hay, está dañado o usa otras métricas."""
-        if not self._is_trained or not self.metadata_path.is_file():
+        """Informe real vigente, o {} si no hay, está dañado, usa otras métricas o
+        se hizo con otros pesos (por ejemplo, otro proceso reentrenó la red)."""
+        if not self._is_trained or self._fingerprint is None:
+            return {}
+        if not self.metadata_path.is_file():
             return {}
         try:
             meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
@@ -424,6 +447,8 @@ class DJBrainService:
         if not isinstance(meta, dict):
             return {}
         if meta.get("quality_metrics_version") != QUALITY_METRICS_VERSION:
+            return {}
+        if meta.get("weights_sha256") != self._fingerprint:
             return {}
         return meta
 
@@ -443,13 +468,19 @@ class DJBrainService:
         return bool(self._real_training_meta().get("params_validated", False))
 
     def save_real_training(self, report: dict[str, object]) -> None:
-        """Guarda pesos e informe tras ajustar la red con transiciones reales."""
+        """Guarda pesos e informe tras ajustar la red con transiciones reales.
+
+        El informe lleva la huella de estos pesos; sin ella no valida a ningunos.
+        """
         self.weights_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.model.state_dict(), self.weights_path)
+        fingerprint = self.weights_fingerprint()
+        meta = dict(report, weights_sha256=fingerprint)
         self.metadata_path.write_text(
-            json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+            json.dumps(meta, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8"
         )
         self._is_trained = True
+        self._fingerprint = fingerprint
 
     @property
     def param_count(self) -> int:
@@ -515,6 +546,7 @@ class DJBrainService:
         # Los pesos sintéticos sustituyen a los validados: su informe ya no vale.
         self.metadata_path.unlink(missing_ok=True)
         self._is_trained = True
+        self._refresh_fingerprint()
 
         return TrainingReport(
             epochs=epochs,

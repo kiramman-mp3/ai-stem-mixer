@@ -36,7 +36,12 @@ import torch.nn.functional as F
 from src.config import BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
-from src.mixer import StemMixer, brain_render_params, is_beatmatchable
+from src.mixer import (
+    BRAIN_PARAM_STRATEGIES,
+    StemMixer,
+    brain_render_params,
+    is_beatmatchable,
+)
 from src.quality import QUALITY_METRICS_VERSION
 from src.sequencer import SequencedStep, evaluate_transition
 
@@ -44,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 MIN_VALIDATION_PAIRS: int = 10
 DEFAULT_MARGIN: float = 0.01
+PARAM_STRATEGIES = BRAIN_PARAM_STRATEGIES
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,8 +82,8 @@ class RealTrainingReport:
     weights_path: str
     quality_metrics_version: int = QUALITY_METRICS_VERSION
     params_pairs: int = 0
-    params_score: float = float("nan")
-    default_params_score: float = float("nan")
+    params_score: float | None = None
+    default_params_score: float | None = None
     params_validated: bool = False
 
     @property
@@ -88,8 +94,13 @@ class RealTrainingReport:
             f"red {self.net_score:.3f} vs reglas {self.rules_score:.3f} "
             f"(máximo posible {self.oracle_score:.3f}) | {verdict}"
         )
-        if self.params_pairs:
-            p_verdict = "se usan" if self.params_validated else "no se usan"
+        if self.params_pairs and self.params_score is not None:
+            if not self.validated:
+                p_verdict = "no se usan (solo con la red validada)"
+            elif self.params_validated:
+                p_verdict = "se usan"
+            else:
+                p_verdict = "no superan a los de por defecto"
             text += (
                 f" | parámetros de la red {self.params_score:.3f} vs por defecto "
                 f"{self.default_params_score:.3f} en {self.params_pairs} pares: {p_verdict}"
@@ -140,7 +151,8 @@ def choose_pairs(
 def _load_cache(path: Path) -> dict[str, RealSample]:
     if not path.is_file():
         return {}
-    data = np.load(path, allow_pickle=False)
+    with np.load(path, allow_pickle=False) as npz:
+        data = {name: npz[name] for name in npz.files}
     n = len(data["keys"])
     # Cachés anteriores no tienen las medidas con los parámetros de la red.
     params = data["params"] if "params" in data else np.full((n, 3), np.nan, np.float32)
@@ -261,27 +273,30 @@ def _params_current(service: DJBrainService, sample: RealSample) -> bool:
 def compare_params(
     service: DJBrainService,
     samples: list[RealSample],
-) -> tuple[int, float, float]:
+    picked: np.ndarray,
+) -> tuple[int, float | None, float | None]:
     """(pares, puntuación con los parámetros de la red, con los de por defecto).
 
-    Solo cuentan los pares medidos con los parámetros que la red predice ahora, y
-    en cada par solo las estrategias medidas de las dos formas.
+    En cada par se compara la estrategia `picked` (la que elegiría la red en ese
+    par sin haberlo visto), que es donde el render aplicaría los parámetros. Solo
+    cuentan los pares medidos con los parámetros que la red predice ahora y en
+    los que esa estrategia usa algún parámetro (`filter_sweep` no usa ninguno).
     """
     with_net: list[float] = []
     default: list[float] = []
-    pairs = 0
-    for sample in samples:
+    for sample, idx in zip(samples, picked):
+        net_score, base_score = sample.param_scores[idx], sample.scores[idx]
+        if np.isnan(net_score) or np.isnan(base_score):
+            continue
+        if STRATEGY_ORDER[idx] not in PARAM_STRATEGIES:
+            continue
         if not _params_current(service, sample):
             continue
-        both = ~np.isnan(sample.param_scores) & ~np.isnan(sample.scores)
-        if not both.any():
-            continue
-        pairs += 1
-        with_net.extend(sample.param_scores[both].tolist())
-        default.extend(sample.scores[both].tolist())
-    if not pairs:
-        return 0, float("nan"), float("nan")
-    return pairs, float(np.mean(with_net)), float(np.mean(default))
+        with_net.append(float(net_score))
+        default.append(float(base_score))
+    if not with_net:
+        return 0, None, None
+    return len(with_net), float(np.mean(with_net)), float(np.mean(default))
 
 
 def _features(service: DJBrainService, samples: list[RealSample]) -> torch.Tensor:
@@ -340,6 +355,17 @@ def cross_validate(
     seed: int = 0,
 ) -> tuple[float, float, float]:
     """Puntuación media de red, reglas y mejor estrategia posible en pares no vistos."""
+    return out_of_fold_picks(feats, samples, folds, seed)[1:]
+
+
+def out_of_fold_picks(
+    feats: torch.Tensor,
+    samples: list[RealSample],
+    folds: int,
+    seed: int = 0,
+) -> tuple[np.ndarray, float, float, float]:
+    """Estrategia que elige la red en cada par sin haberlo visto, y las tres medias
+    de `cross_validate`."""
     scores = np.stack([s.scores for s in samples])
     rule_idx = np.array([s.rule_idx for s in samples])
     n = len(samples)
@@ -352,17 +378,11 @@ def cross_validate(
         picked[test] = _choose(head, feats[test], scores[test])
     rows = np.arange(n)
     return (
+        picked,
         float(np.mean(scores[rows, picked])),
         float(np.mean(scores[rows, rule_idx])),
         float(np.mean(np.nanmax(scores, axis=1))),
     )
-
-
-def _json_safe(report: dict[str, object]) -> dict[str, object]:
-    """NaN no es JSON válido: se guarda como null."""
-    return {
-        k: None if isinstance(v, float) and np.isnan(v) else v for k, v in report.items()
-    }
 
 
 def train_on_real(
@@ -381,20 +401,25 @@ def train_on_real(
         service.train_curriculum()
 
     feats = _features(service, samples)
-    net, rules, oracle = cross_validate(feats, samples, folds)
+    picked, net, rules, oracle = out_of_fold_picks(feats, samples, folds)
     validated = len(samples) >= MIN_VALIDATION_PAIRS and net > rules + margin
+
+    # La capa de estrategia no influye en los parámetros: se comparan antes de
+    # cambiarla, con las elecciones de la red en pares no vistos.
+    p_pairs, p_net, p_default = compare_params(service, samples, picked)
+    params_validated = bool(
+        p_pairs >= MIN_VALIDATION_PAIRS
+        and p_net is not None
+        and p_default is not None
+        and p_net > p_default + margin
+    )
 
     scores = np.stack([s.scores for s in samples])
     head = fit_head(feats, scores)
+    service.begin_weights_change()  # hasta guardar, el informe anterior no vale
     with torch.no_grad():
         service.model.strategy_head.weight.copy_(head.weight)
         service.model.strategy_head.bias.copy_(head.bias)
-
-    # Cambiar la capa de estrategia no toca la de parámetros: se comparan ya.
-    p_pairs, p_net, p_default = compare_params(service, samples)
-    params_validated = (
-        p_pairs >= MIN_VALIDATION_PAIRS and p_net > p_default + margin
-    )
 
     report = RealTrainingReport(
         pairs=len(samples),
@@ -405,9 +430,9 @@ def train_on_real(
         validated=validated,
         weights_path=str(service.weights_path),
         params_pairs=p_pairs,
-        params_score=round(p_net, 4),
-        default_params_score=round(p_default, 4),
+        params_score=None if p_net is None else round(p_net, 4),
+        default_params_score=None if p_default is None else round(p_default, 4),
         params_validated=params_validated,
     )
-    service.save_real_training(_json_safe(asdict(report)))
+    service.save_real_training(asdict(report))
     return report

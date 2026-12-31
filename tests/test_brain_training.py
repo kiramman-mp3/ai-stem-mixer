@@ -151,13 +151,18 @@ class TestBrainTraining(unittest.TestCase):
 
             base = [_sample(i, "bass_swap", "bass_swap", rng) for i in range(12)]
             better = [with_params(x, 0.05) for x in base]
-            pairs, net, default = compare_params(service, better)
+            bass = np.full(12, STRATEGY_TO_IDX["bass_swap"])
+            pairs, net, default = compare_params(service, better, bass)
             self.assertEqual(pairs, 12)
+            assert net is not None and default is not None
             self.assertAlmostEqual(net - default, 0.05, places=4)
+            # filter_sweep no usa parámetros: no cuenta para la comparación.
+            sweep = np.full(12, STRATEGY_TO_IDX["filter_sweep"])
+            self.assertEqual(compare_params(service, better, sweep)[0], 0)
             report = train_on_real(service, better, folds=3)
             self.assertTrue(report.params_validated)
             self.assertTrue(service.params_validated)
-            self.assertIn("se usan", report.summary)
+            self.assertIn("solo con la red validada", report.summary)  # la red no ganó
 
             # Gana a los de por defecto, pero la red no está validada: no se usan.
             mixer = StemMixer(None, brain=service, brain_decides=True)  # type: ignore[arg-type]
@@ -179,6 +184,33 @@ class TestBrainTraining(unittest.TestCase):
             self.assertIn("sin medir", unmeasured.summary)
             meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
             self.assertIsNone(meta["params_score"])  # NaN se guarda como null
+
+    def test_report_only_validates_the_weights_it_was_made_with(self) -> None:
+        rng = np.random.default_rng(3)
+        samples = [_sample(i, "bass_swap", "bass_swap", rng) for i in range(12)]
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "brain.pt"
+            service = DJBrainService(weights_path=weights)
+            service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
+            train_on_real(service, samples, folds=3)
+            meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
+            service.metadata_path.write_text(
+                json.dumps(dict(meta, validated=True)), encoding="utf-8"
+            )
+            self.assertTrue(service.validated)
+            self.assertTrue(DJBrainService(weights_path=weights).validated)  # recargada
+
+            # Otro proceso guarda otro informe (otros pesos): este ya no vale.
+            other = dict(meta, validated=True, weights_sha256="0" * 64)
+            service.metadata_path.write_text(json.dumps(other), encoding="utf-8")
+            self.assertFalse(service.validated)
+
+            # Pesos cambiados en memoria sin guardar: tampoco vale.
+            service.metadata_path.write_text(
+                json.dumps(dict(meta, validated=True)), encoding="utf-8"
+            )
+            service.begin_weights_change()
+            self.assertFalse(service.validated)
 
 
 if __name__ == "__main__":

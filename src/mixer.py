@@ -200,6 +200,10 @@ class StrategyEvaluation:
     )
 
 
+# Estrategias cuyo render usa algún parámetro de la red (`filter_sweep` y el corte, ninguno).
+BRAIN_PARAM_STRATEGIES: frozenset[str] = frozenset({"bass_swap", "stem_swap", "acapella_out"})
+
+
 def brain_render_params(prediction: Any) -> tuple[float, float, float]:
     """(punto de swap, profundidad de ducking, intensidad de filtro) de una predicción."""
     return (
@@ -622,11 +626,14 @@ class StemMixer:
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis,
             is_cut=strategy == TransitionStrategy.DRUM_ROLL_CUT,
         )
-        params = (
-            brain_render_params(prediction)
-            if self.brain_params and prediction is not None
-            else None
+        # Solo si decidió la red: con una estrategia forzada o un corte no se aplican.
+        uses_params = (
+            self.brain_params
+            and prediction is not None
+            and strategy_override is None
+            and strategy.value in BRAIN_PARAM_STRATEGIES
         )
+        params = brain_render_params(prediction) if uses_params else None
         transition_audio, next_offset, quality = self._render_and_measure(
             strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm,
             params=params,

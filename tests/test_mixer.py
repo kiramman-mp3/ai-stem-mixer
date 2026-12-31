@@ -424,23 +424,33 @@ class TestMixer(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db, steps = _build_library(root)
-            overrides = {
-                (steps[0].track.file_hash, steps[1].track.file_hash): TransitionStrategy.BASS_SWAP
-            }
             renders = {}
             for name, params_ok in (("off", False), ("on", True)):
                 mixer = StemMixer(
                     db, brain=_ValidatedBrain("bass_swap", params_ok), brain_decides=True
                 )
-                renders[name] = mixer.render_mix(
-                    steps, root / f"{name}.wav", strategy_overrides=overrides
-                )
+                renders[name] = mixer.render_mix(steps, root / f"{name}.wav")
+            self.assertEqual(renders["on"].transitions[0].strategy, TransitionStrategy.BASS_SWAP)
             self.assertIsNone(renders["off"].transitions[0].brain_params)
             self.assertEqual(renders["on"].transitions[0].brain_params, (0.45, 0.7, 0.4))
             audio_off, _ = sf.read(str(renders["off"].output_path))
             audio_on, _ = sf.read(str(renders["on"].output_path))
             self.assertEqual(audio_off.shape, audio_on.shape)
             self.assertFalse(np.allclose(audio_off, audio_on))
+
+            # Si el usuario fuerza la estrategia, decide él: sin parámetros de la red.
+            forced = StemMixer(
+                db, brain=_ValidatedBrain("bass_swap", True), brain_decides=True
+            ).render_mix(
+                steps,
+                root / "forced.wav",
+                strategy_overrides={
+                    (steps[0].track.file_hash, steps[1].track.file_hash):
+                        TransitionStrategy.BASS_SWAP
+                },
+            )
+            self.assertEqual(forced.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
+            self.assertIsNone(forced.transitions[0].brain_params)
 
     def test_transition_bars_are_configurable(self) -> None:
         sr = 8000
