@@ -137,6 +137,30 @@ class TestCLI(unittest.TestCase):
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(data["transitions"], [])
 
+    def test_build_mix_rejects_start_track_without_stems_or_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            # Una pista analizada pero sin stems todavía.
+            pending = db.get_track_by_hash("hash_b.wav")
+            assert pending is not None
+            pending_id = db.upsert_track(dataclasses.replace(
+                pending, file_hash="hash_c", file_path=str(root / "c.wav"), file_name="c.wav"
+            ))
+            out_wav = root / "set.wav"
+            for start_id, expected in ((pending_id, "stems"), (999, "no existe")):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    rc = main([
+                        "--db", str(db_path), "build-mix", str(out_wav),
+                        "--start-track-id", str(start_id),
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertIn(expected, err.getvalue())
+
     def test_build_mix_transition_bars_option(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
