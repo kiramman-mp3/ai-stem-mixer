@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,17 @@ import numpy as np
 import soundfile as sf
 
 from src.player import RealtimeAudioPlayer, compute_waveform_peaks
+
+
+def _wait_buffered(player: RealtimeAudioPlayer, frames: int, timeout: float = 3.0) -> None:
+    """Espera a que el hilo lector tenga `frames` en el búfer (o llegue al final)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with player._cond:
+            if player._buffered >= frames or player._eof:
+                return
+        time.sleep(0.005)
+    raise AssertionError("el lector no llenó el búfer a tiempo")
 
 
 class TestRealtimeAudioPlayer(unittest.TestCase):
@@ -48,6 +60,7 @@ class TestRealtimeAudioPlayer(unittest.TestCase):
                 self.assertAlmostEqual(player.volume, 0.5, places=3)
 
                 # Simular invocación de callback sin abrir hardware de audio
+                _wait_buffered(player, 512)
                 player._playing = True
                 player._paused = False
                 buf = np.zeros((512, 2), dtype=np.float32)
@@ -59,6 +72,82 @@ class TestRealtimeAudioPlayer(unittest.TestCase):
                 self.assertTrue(player.is_paused)
                 player._callback(buf, 512, None, None)
                 self.assertEqual(float(np.max(np.abs(buf))), 0.0)
+            finally:
+                player.close()
+
+    def _ramp_wav(self, tmp: str, sr: int = 8000, seconds: int = 3) -> Path:
+        wav = Path(tmp) / "ramp.wav"
+        ramp = np.linspace(0.0, 0.9, sr * seconds, dtype=np.float32)
+        sf.write(str(wav), np.stack([ramp, ramp], axis=1), sr, subtype="FLOAT")
+        return wav
+
+    def test_callback_never_reads_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(self._ramp_wav(tmp))
+                _wait_buffered(player, 256)
+                player._playing = True
+                real = player._sf
+
+                class Guard:
+                    def __getattr__(self, name: str) -> object:
+                        raise AssertionError(f"el callback tocó el archivo ({name})")
+
+                with player._cond:
+                    player._sf = Guard()
+                buf = np.zeros((256, 2), dtype=np.float32)
+                player._callback(buf, 256, None, None)
+                self.assertGreater(float(np.max(buf)), 0.0)
+                with player._cond:
+                    player._sf = real
+            finally:
+                player.close()
+
+    def test_seek_plays_from_the_new_position(self) -> None:
+        sr = 8000
+        with tempfile.TemporaryDirectory() as tmp:
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(self._ramp_wav(tmp, sr=sr))
+                player.set_volume(1.0)
+                _wait_buffered(player, sr // 2)
+                player.seek(2.0)
+                _wait_buffered(player, 256)
+                player._playing = True
+                buf = np.zeros((256, 2), dtype=np.float32)
+                player._callback(buf, 256, None, None)
+                expected = 0.9 * (2 * sr) / (3 * sr - 1)
+                self.assertAlmostEqual(float(buf[0, 0]), expected, places=3)
+                self.assertAlmostEqual(player.current_time_sec, 2.0 + 256 / sr, places=3)
+            finally:
+                player.close()
+
+    def test_end_of_file_stops_and_empty_buffer_gives_silence(self) -> None:
+        sr = 8000
+        with tempfile.TemporaryDirectory() as tmp:
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(self._ramp_wav(tmp, sr=sr, seconds=1))
+                player.seek(0.95)
+                _wait_buffered(player, sr)  # hasta el final
+                player._playing = True
+                buf = np.zeros((1024, 2), dtype=np.float32)
+                player._callback(buf, 1024, None, None)
+                self.assertFalse(player.is_playing)
+                self.assertEqual(player.underruns, 0)
+
+                # Búfer vacío antes del final: silencio y se cuenta, sin bloquear.
+                with player._cond:
+                    player._reset_buffer_unlocked(0)
+                    player._closing = True  # el lector no rellena
+                    player._primed = True  # como si ya hubiera sonado desde el salto
+                player._playing = True
+                buf.fill(1.0)
+                player._callback(buf, 1024, None, None)
+                self.assertEqual(float(np.max(np.abs(buf))), 0.0)
+                self.assertEqual(player.underruns, 1)
+                self.assertTrue(player.is_playing)
             finally:
                 player.close()
 
