@@ -140,6 +140,7 @@ ai-stem-mixer/
 ├── roadmap.md               # Pendientes detallados, resultados medidos y su motivo
 ├── requirements.txt         # Dependencias de ejecución
 ├── requirements-dev.txt     # Dependencias de desarrollo (flake8, pytest)
+├── requirements-intel.txt   # Opcional: OpenVINO para la GPU Intel
 ├── docs/capturas/           # Capturas de la GUI con biblioteca sintética
 ├── src/
 │   ├── __init__.py          # Versión del paquete
@@ -221,6 +222,10 @@ ai-stem-mixer/
    ```powershell
    pip install -r requirements.txt
    pip install -r requirements-dev.txt
+   ```
+   Para acelerar Demucs en una GPU Intel (Arc) con OpenVINO, instala también las dependencias opcionales:
+   ```powershell
+   pip install -r requirements-intel.txt
    ```
 
 4. No hay variables de entorno ni claves API: todo funciona en local. Lo que genera la app (`data/library.db`, `data/stems_cache/`, `data/settings.json`, `data/openvino/`, `data/dj_brain.pt`) está excluido en `.gitignore`. Si algún día añades secretos, nunca se guardan en el repositorio.

@@ -1,0 +1,3 @@
+# Opcional: aceleración de Demucs en GPU Intel (Arc) con OpenVINO (--device openvino-gpu).
+# Instálalo junto al resto: pip install -r requirements.txt -r requirements-intel.txt
+openvino>=2025.0
