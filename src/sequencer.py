@@ -126,7 +126,7 @@ def evaluate_transition(track_a: TrackMetadata, track_b: TrackMetadata) -> Trans
 def _cost_matrix(edge_matrix: list[list[TransitionEdge | None]]) -> np.ndarray:
     """Costes de las aristas en una matriz `(n, n)`; la diagonal no se usa."""
     n = len(edge_matrix)
-    costs = np.zeros((n, n), dtype=np.float64)
+    costs = np.full((n, n), np.inf, dtype=np.float64)
     for i, row in enumerate(edge_matrix):
         for j, edge in enumerate(row):
             if edge is not None:
@@ -153,7 +153,9 @@ def _greedy_path_from_start(start_idx: int, costs: np.ndarray) -> tuple[list[int
 
 
 def _path_cost(order: list[int], costs: np.ndarray) -> float:
-    idx = np.asarray(order)
+    idx = np.asarray(order, dtype=np.intp)
+    if idx.size < 2:
+        return 0.0
     return float(costs[idx[:-1], idx[1:]].sum())
 
 
@@ -171,7 +173,8 @@ def _refine_two_opt(
     hasta que ninguna mejore.
     """
     n = len(order)
-    if n < 4:
+    # Con costes asimétricos, invertir ayuda incluso con 2 o 3 pistas.
+    if n < 2:
         return list(order)
 
     best = np.asarray(order, dtype=np.int64)
