@@ -12,6 +12,7 @@ from typing import Sequence
 from src.analyzer import AudioAnalyzer, normalize_bpm, refine_bpm_from_beats
 from src.config import (
     ALLOWED_TRANSITION_BARS,
+    ANALYSIS_VERSION,
     DEFAULT_DB_PATH,
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
@@ -25,6 +26,7 @@ from src.housekeeping import find_cleanup_targets, remove_targets
 from src.key_detection import normalize_key_input
 from src.dsp import TimeStretchUnavailableError
 from src.mixer import MixRenderResult, StemMixer
+from src.quality import QUALITY_METRICS_VERSION
 from src.separator import StemSeparator, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer
 
@@ -189,7 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
         "upgrade-analysis",
         help=(
             "Actualiza las pistas analizadas con una versión anterior (inicio de compás, "
-            "frases); conserva BPM, rejilla de beats y stems."
+            "frases y tonalidad estimada); conserva BPM, rejilla de beats, tonalidades "
+            "manuales y stems."
         ),
     )
     subparsers.add_parser(
@@ -343,6 +346,7 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
     """Guarda las métricas del render en JSON para comparar versiones del motor."""
     report = {
         "output": str(result.output_path),
+        "quality_metrics_version": QUALITY_METRICS_VERSION,
         "duration_sec": result.duration_sec,
         "master_peak_dbfs": result.master_peak_dbfs,
         "transitions": [
@@ -367,6 +371,8 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
         MIN_TRAINING_PAIRS,
         choose_pairs,
         collect_samples,
+        outdated_message,
+        outdated_tracks,
         train_on_real,
     )
     from src.dj_brain import DJBrainService
@@ -374,6 +380,10 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     tracks = [t for t in db.list_tracks() if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))]
     if len(tracks) < 2:
         print("Error: hacen falta al menos 2 pistas con stems.", file=sys.stderr)
+        return 1
+    stale = outdated_tracks(tracks)
+    if stale:
+        print(f"Error: {outdated_message(len(stale))}", file=sys.stderr)
         return 1
     plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
     pairs = choose_pairs(plan, tracks, args.pairs)
@@ -526,8 +536,8 @@ def handle_set_key(args: argparse.Namespace, db: DatabaseManager) -> int:
     if args.auto:
         updated = dataclasses.replace(track, key_source="auto", analysis_version=1)
         db.upsert_track(updated)
-        print(f"[set-key] {track.file_name}: vuelve a la tonalidad estimada "
-              "en el próximo análisis.")
+        print(f"[set-key] {track.file_name}: vuelve a la tonalidad estimada; "
+              "ejecuta `upgrade-analysis` para recalcularla.")
         return 0
     try:
         name, camelot = normalize_key_input(args.key)
@@ -574,6 +584,9 @@ def handle_status(db: DatabaseManager) -> int:
         )
     print("-" * 78)
     print(f"Stems listos en caché: {cached_count}/{len(tracks)}")
+    stale = sum(t.analysis_version < ANALYSIS_VERSION for t in tracks)
+    if stale:
+        print(f"Análisis antiguo en {stale} pista(s): ejecuta `upgrade-analysis`.")
     return 0
 
 

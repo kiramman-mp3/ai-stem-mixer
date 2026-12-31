@@ -290,6 +290,12 @@ class TestPairKey(unittest.TestCase):
         self.assertNotEqual(old, newer)
         self.assertTrue(old.startswith("h1:h2:16:"))
 
+    def test_key_changes_with_manual_key_or_bpm(self) -> None:
+        a, b = _track(1), _track(2)
+        old = pair_key(a, b, 16)
+        self.assertNotEqual(old, pair_key(dataclasses.replace(a, camelot_code="1A"), b, 16))
+        self.assertNotEqual(old, pair_key(a, dataclasses.replace(b, bpm=b.bpm + 1.0), 16))
+
 
 if __name__ == "__main__":
     unittest.main()
