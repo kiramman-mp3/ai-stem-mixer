@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.config import BEATMATCH_TOLERANCE
+from src.config import ANALYSIS_VERSION, BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 from src.dsp import TimeStretchUnavailableError
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -84,6 +84,7 @@ class RealTrainingReport:
     validated: bool
     weights_path: str
     quality_metrics_version: int = QUALITY_METRICS_VERSION
+    analysis_version: int = ANALYSIS_VERSION
     params_pairs: int = 0
     params_score: float | None = None
     default_params_score: float | None = None

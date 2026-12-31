@@ -167,7 +167,12 @@ class TestBrainTraining(unittest.TestCase):
             stale = dict(meta, quality_metrics_version=meta["quality_metrics_version"] - 1)
             service.metadata_path.write_text(json.dumps(stale), encoding="utf-8")
             self.assertFalse(service.validated)
+            # Ni una hecha con el análisis anterior (otros compases y cues).
+            old_analysis = dict(meta, analysis_version=meta["analysis_version"] - 1)
+            service.metadata_path.write_text(json.dumps(old_analysis), encoding="utf-8")
+            self.assertFalse(service.validated)
             service.metadata_path.write_text(json.dumps(meta), encoding="utf-8")
+            self.assertTrue(service.validated)
 
             # Reentrenar con datos sintéticos invalida el informe real.
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
