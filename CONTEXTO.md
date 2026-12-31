@@ -27,7 +27,7 @@ exports:   db + plan -> rekordbox.py (XML) / serato.py (copias etiquetadas)
 train:     brain_training mide las 4 estrategias largas por par y ajusta solo la capa final
 ```
 
-La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms. Los hilos nunca tocan Tk: los ajustes se leen antes de lanzarlos (`_mixer_factory`) y el monitor de IA encola sus mensajes y los muestra en su `_tick`. Entrenar la red marca la app como ocupada.
+La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms. El reproductor (`player.py`) tiene un hilo lector por archivo que llena un búfer de ~1 s; el callback de audio solo copia memoria y nunca lee del disco. Los hilos nunca tocan Tk: los ajustes se leen antes de lanzarlos (`_mixer_factory`) y el monitor de IA encola sus mensajes y los muestra en su `_tick`. Entrenar la red marca la app como ocupada.
 
 ## Estructura
 
