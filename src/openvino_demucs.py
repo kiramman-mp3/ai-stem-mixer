@@ -190,6 +190,14 @@ def accelerate_with_openvino(model: Any, device: str, name: str = "htdemucs") ->
     import torch
     from demucs.htdemucs import HTDemucs
 
+    try:
+        import openvino  # noqa: F401
+    except ImportError as exc:
+        raise RuntimeError(
+            "OpenVINO no está instalado. Para usar la GPU Intel instala "
+            "las dependencias opcionales: pip install -r requirements-intel.txt"
+        ) from exc
+
     members = getattr(model, "models", [model])
     for index, member in enumerate(members):
         if not isinstance(member, HTDemucs):

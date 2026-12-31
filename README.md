@@ -140,9 +140,13 @@ ai-stem-mixer/
 ├── roadmap.md               # Pendientes detallados, resultados medidos y su motivo
 ├── requirements.txt         # Dependencias de ejecución
 ├── requirements-dev.txt     # Dependencias de desarrollo (flake8, pytest)
+├── requirements-intel.txt   # Opcional: OpenVINO para la GPU Intel
+├── .github/workflows/ci.yml # CI: flake8 y pytest en cada push y PR
 ├── docs/capturas/           # Capturas de la GUI con biblioteca sintética
+├── scripts/
+│   └── measure_library.py   # Mide las 4 estrategias en pares fijos (JSON antes/después)
 ├── src/
-│   ├── __init__.py          # Versión del paquete
+│   ├── __init__.py          # Versión del paquete (lee VERSION)
 │   ├── config.py            # Rutas, constantes DSP y parámetros de Demucs
 │   ├── db.py                # Esquema SQLite, migraciones y acceso
 │   ├── analyzer.py          # Ingesta, BPM, Camelot, intro/outro y frases
@@ -181,6 +185,7 @@ ai-stem-mixer/
     ├── test_gui_text.py     # Nombres sencillos de la interfaz
     ├── test_housekeeping.py # Limpieza y comando clean
     ├── test_main.py         # Subcomandos de la CLI
+    ├── test_measure_library.py # Resumen del script de medición
     ├── test_mixer.py        # DSP, 5 estrategias y render de extremo a extremo
     ├── test_openvino_demucs.py # El modelo partido y OpenVINO igualan a PyTorch
     ├── test_player.py       # Búfer del lector, seek, mono, fin de archivo y waveform
@@ -221,6 +226,10 @@ ai-stem-mixer/
    ```powershell
    pip install -r requirements.txt
    pip install -r requirements-dev.txt
+   ```
+   Para acelerar Demucs en una GPU Intel (Arc) con OpenVINO, instala también las dependencias opcionales:
+   ```powershell
+   pip install -r requirements-intel.txt
    ```
 
 4. No hay variables de entorno ni claves API: todo funciona en local. Lo que genera la app (`data/library.db`, `data/stems_cache/`, `data/settings.json`, `data/openvino/`, `data/dj_brain.pt`) está excluido en `.gitignore`. Si algún día añades secretos, nunca se guardan en el repositorio.
@@ -266,8 +275,9 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 128 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
-| `flake8 src tests` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
+| `python -m pytest` | Ejecuta las 130 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
+| `python -m scripts.measure_library data/medicion.json` | Mide las transiciones de la biblioteca; con `--compare antes.json` compara dos mediciones. |
 
 ---
 

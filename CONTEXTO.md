@@ -8,7 +8,7 @@ AI Stem-Mixer es un DJ automático local: analiza una carpeta de música (MP3/FL
 
 - Python 3.10+ (probado con 3.13 en Windows 11). Sin `pyproject`: dependencias en `requirements.txt` con versiones mínimas (`>=`).
 - Audio: `numpy`, `scipy`, `librosa`, `soundfile`, `pedalboard` (time-stretch R2, filtros, eco), `pyrubberband` (alternativa).
-- Separación: `demucs` (`htdemucs`, `htdemucs_ft`) sobre `torch`; `openvino` opcional para GPU Intel.
+- Separación: `demucs` (`htdemucs`, `htdemucs_ft`) sobre `torch`; `openvino` opcional para GPU Intel, en `requirements-intel.txt`.
 - Red propia: `DeepDJTransitionNet` en PyTorch (~9,7 M parámetros).
 - Persistencia: SQLite (`data/library.db`) y stems WAV en `data/stems_cache/<sha256>/`.
 - GUI: Tkinter, `pillow`, `sounddevice`, `psutil`. Etiquetas Serato con `mutagen`.
@@ -50,7 +50,9 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (128 pruebas)
+tests/                  una suite por módulo (130 pruebas)
+scripts/measure_library.py  mide las 4 estrategias en pares fijos de la biblioteca (JSON antes/después)
+.github/workflows/ci.yml    CI: flake8 y pytest en Ubuntu con torch CPU (la GUI se salta sin pantalla)
 MASTER_PROMPT.md        especificación original del proyecto
 roadmap.md              pendientes y resultados medidos
 ```
@@ -59,11 +61,13 @@ roadmap.md              pendientes y resultados medidos
 
 ```
 pip install -r requirements-dev.txt
+pip install -r requirements-intel.txt   # opcional: OpenVINO para GPU Intel
 python -m src.main scan <carpeta> [--device openvino-gpu]
 python -m src.main build-mix salida.wav [--transition-bars 16]
 python -m src.main gui
-python -m pytest          # 128 pruebas, ~1 min
-python -m flake8 src tests
+python -m pytest          # 130 pruebas, ~1 min
+python -m flake8 src tests scripts
+python -m scripts.measure_library data/medicion.json [--compare data/antes.json]
 ```
 
 No hay build: es una aplicación de escritorio que se ejecuta con Python.
@@ -88,7 +92,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 
 ## Estado
 
-- Versión `1.0.1.0` (archivo `VERSION`), que se etiquetará `v1.0.1.0` al integrar en `main`. `src/__init__.py` sigue con `1.0.0` y la etiqueta `v1.0.0` es anterior a la regla de cuatro números.
+- Versión `1.0.1.0` (archivo `VERSION`, que también lee `src/__init__.py`). La etiqueta `v1.0.0` es anterior a la regla de cuatro números.
 - 1.0.1.0: re-etiquetar archivos sin error, limitador con anticipación, secuenciador rápido, `clean` seguro, GUI y reproductor sin tocar Tk ni el disco desde hilos o el callback, error claro sin time-stretch, numeración de Serato según el set, parámetros de la red con validación propia y validación sin las canciones de cada par.
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos:
