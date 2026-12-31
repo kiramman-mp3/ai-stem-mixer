@@ -12,6 +12,8 @@ import shutil
 
 import numpy as np
 
+from src.config import MASTER_CEILING_DB
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,12 +56,22 @@ def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
     return arr[:2]
 
 
+class TimeStretchUnavailableError(RuntimeError):
+    """No hay ningún motor de time-stretch que conserve el tono."""
+
+
 def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.ndarray:
-    """Ajusta el tempo sin cambiar el tono (Rubber Band vía `pedalboard`, con fallbacks)."""
+    """Ajusta el tempo sin cambiar el tono (Rubber Band vía `pedalboard` o `pyrubberband`).
+
+    Si ningún motor funciona lanza `TimeStretchUnavailableError`. No se recurre a
+    remuestrear: eso cambia el tono (como el pitch fader sin key lock) y la
+    canción entraría desafinada respecto a la otra.
+    """
     stereo = _ensure_stereo(audio)
     if abs(rate - 1.0) < 1e-4 or stereo.shape[1] == 0:
         return stereo
 
+    errors: list[str] = []
     try:
         import pedalboard
 
@@ -77,6 +89,7 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
         return _ensure_stereo(stretched)
     except Exception as exc:  # pragma: no cover - depende de la build de pedalboard
         logger.warning("pedalboard.time_stretch no disponible (%s).", exc)
+        errors.append(f"pedalboard: {exc}")
 
     if shutil.which("rubberband") is not None:
         try:
@@ -85,16 +98,17 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
             stretched = pyrb.time_stretch(stereo.T, sample_rate, rate)
             return _ensure_stereo(stretched.T)
         except Exception as exc:
-            logger.warning("pyrubberband falló (%s), usando resampling limpio.", exc)
+            logger.warning("pyrubberband falló (%s).", exc)
+            errors.append(f"pyrubberband: {exc}")
+    else:
+        errors.append("pyrubberband: no se encontró el ejecutable `rubberband`")
 
-    # Resampling lineal de alta precisión (como pitch fader de CDJ/tornamesa: 0 artefactos)
-    n_in = stereo.shape[1]
-    n_out = max(1, int(round(n_in / rate)))
-    x_old = np.arange(n_in, dtype=np.float64)
-    x_new = np.linspace(0.0, n_in - 1, n_out, dtype=np.float64)
-    left = np.interp(x_new, x_old, stereo[0]).astype(np.float32)
-    right = np.interp(x_new, x_old, stereo[1]).astype(np.float32)
-    return np.vstack([left, right])
+    raise TimeStretchUnavailableError(
+        "No se pudo ajustar el tempo sin cambiar el tono ("
+        + "; ".join(errors)
+        + "). Reinstala las dependencias con `pip install -r requirements.txt` "
+        "o instala Rubber Band (`rubberband`) y vuelve a intentarlo."
+    )
 
 
 def apply_tempo_ramp(
@@ -121,7 +135,9 @@ def apply_tempo_ramp(
             transient_mode="crisp",
         )
         return _ensure_stereo(ramped)
-    except Exception:
+    except Exception as exc:
+        # Sin rampa variable: tempo medio constante (sigue conservando el tono).
+        logger.warning("Rampa de tempo no disponible (%s); uso el tempo medio.", exc)
         avg_rate = 0.5 * (start_rate + end_rate)
         return time_stretch_stem(stereo, sample_rate, avg_rate)
 
@@ -256,8 +272,10 @@ def fit_stem_gains(
 ) -> dict[str, float]:
     """Recupera el balance real de la mezcla: ajusta ganancias para que Σ stems ≈ original.
 
-    Los stems se guardaron normalizados por separado, así que su suma directa no suena
-    como la canción original. Se resuelve por mínimos cuadrados.
+    Los stems se guardan normalizados con una ganancia común, pero la separación no es
+    perfecta (fugas entre stems, energía que Demucs reparte de más o de menos), así
+    que su suma directa no suena igual que la canción original. Se corrige con una
+    ganancia por stem ajustada por mínimos cuadrados.
     """
     names = ("vocals", "drums", "bass", "other")
     n = min(original.shape[1], *(stems[k].shape[1] for k in names))
@@ -269,31 +287,75 @@ def fit_stem_gains(
     return {k: float(np.clip(g, 0.05, 4.0)) for k, g in zip(names, gains)}
 
 
+def limit_peaks(
+    audio: np.ndarray,
+    sample_rate: int,
+    ceiling_db: float = MASTER_CEILING_DB,
+    lookahead_ms: float = 5.0,
+    release_db_per_sec: float = 30.0,
+    initial_attenuation_db: float = 0.0,
+) -> tuple[np.ndarray, float]:
+    """Limitador de picos con anticipación; devuelve el audio y la atenuación final.
+
+    1. Atenuación necesaria por muestra (en dB) para que el pico estéreo quede en
+       `ceiling_db`; cero bajo el techo.
+    2. Release lineal en dB: la atenuación baja `release_db_per_sec` por segundo.
+       Es `max_k(req[k] - r·(n-k))`, que se calcula con un máximo acumulado sin
+       bucles por muestra. `initial_attenuation_db` es la atenuación con la que
+       terminó el bloque anterior, para que el release continúe entre bloques.
+    3. Anticipación: máximo hacia delante en `lookahead_ms` y media móvil causal
+       de la misma longitud. Cada ventana de la media contiene el pico, así que
+       la atenuación llega completa a él y la ganancia baja en rampa, sin clics.
+
+    Solo se atenúan los picos y las rampas de anticipación y release que los
+    rodean; el resto de la señal sale idéntico. Ambos canales reciben la misma
+    ganancia para no mover la imagen estéreo.
+    """
+    if release_db_per_sec <= 0.0:
+        raise ValueError("release_db_per_sec debe ser positivo.")
+    stereo = _ensure_stereo(audio)
+    n = stereo.shape[1]
+    initial = max(0.0, float(initial_attenuation_db))
+    if n == 0:
+        return stereo, initial
+    ceiling_linear = float(10.0 ** (ceiling_db / 20.0))
+    peak = np.max(np.abs(stereo), axis=0).astype(np.float64)
+    if initial <= 0.0 and float(np.max(peak)) <= ceiling_linear:
+        return stereo.astype(np.float32), 0.0
+
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+
+    required = np.maximum(0.0, 20.0 * np.log10(np.maximum(peak, 1e-12) / ceiling_linear))
+    rate = float(release_db_per_sec) / float(sample_rate)
+    ramp = rate * np.arange(n, dtype=np.float64)
+    released = np.maximum.accumulate(required + ramp) - ramp
+    if initial > 0.0:
+        released = np.maximum(released, initial - rate - ramp)
+
+    look = max(1, int(round(lookahead_ms * 1e-3 * sample_rate)))
+    # Ventana [k, k + look] y media de [k - look, k]: ambas incluyen el pico.
+    ahead = maximum_filter1d(
+        released, size=look + 1, origin=-((look + 1) // 2), mode="nearest"
+    )
+    smoothed = uniform_filter1d(ahead, size=look + 1, origin=look // 2, mode="nearest")
+    attenuation = np.maximum(smoothed, required)
+    # La suma deslizante de uniform_filter1d deja residuos de ~1e-9 dB.
+    attenuation[attenuation < 1e-6] = 0.0
+
+    gain = np.power(10.0, -attenuation / 20.0).astype(np.float32)
+    out = stereo.astype(np.float32) * gain
+    # Red de seguridad contra el redondeo; con la atenuación de arriba no actúa.
+    np.clip(out, -ceiling_linear, ceiling_linear, out=out)
+    return out, float(released[-1])
+
+
 def soft_limit_master(
     audio: np.ndarray,
     sample_rate: int,
-    ceiling_db: float = -0.5,
+    ceiling_db: float = MASTER_CEILING_DB,
 ) -> np.ndarray:
-    """Limitador transparente (ganancia unitaria bajo el codo, curva tanh suave en picos)."""
-    del sample_rate
-    stereo = _ensure_stereo(audio)
-    if stereo.shape[1] == 0:
-        return stereo
-
-    ceiling_linear = float(10.0 ** (ceiling_db / 20.0))
-    knee = ceiling_linear * 0.75
-    headroom = max(1e-6, ceiling_linear - knee)
-
-    mag = np.abs(stereo)
-    above = mag > knee
-    if not np.any(above):
-        return stereo.astype(np.float32)
-
-    out = stereo.copy()
-    excess = (mag[above] - knee) / headroom
-    compressed = knee + headroom * np.tanh(excess)
-    out[above] = np.sign(stereo[above]) * compressed
-    return out.astype(np.float32)
+    """`limit_peaks` para un bloque aislado (sin estado previo)."""
+    return limit_peaks(audio, sample_rate, ceiling_db=ceiling_db)[0]
 
 
 def _linear_fade(length: int, start: float, end: float) -> np.ndarray:

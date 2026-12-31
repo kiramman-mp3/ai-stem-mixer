@@ -1,0 +1,98 @@
+# Contexto del proyecto
+
+## Qué es
+
+AI Stem-Mixer es un DJ automático local: analiza una carpeta de música (MP3/FLAC/WAV), separa cada canción en voz, batería, bajo y resto con Demucs, ordena el set por tonalidad Camelot, BPM y energía, y renderiza un WAV/FLAC continuo con transiciones hechas a partir de los stems. Se usa por CLI o por una GUI Tkinter guiada. Es un proyecto personal y de portafolio.
+
+## Stack
+
+- Python 3.10+ (probado con 3.13 en Windows 11). Sin `pyproject`: dependencias en `requirements.txt` con versiones mínimas (`>=`).
+- Audio: `numpy`, `scipy`, `librosa`, `soundfile`, `pedalboard` (time-stretch R2, filtros, eco), `pyrubberband` (alternativa).
+- Separación: `demucs` (`htdemucs`, `htdemucs_ft`) sobre `torch`; `openvino` opcional para GPU Intel.
+- Red propia: `DeepDJTransitionNet` en PyTorch (~9,7 M parámetros).
+- Persistencia: SQLite (`data/library.db`) y stems WAV en `data/stems_cache/<sha256>/`.
+- GUI: Tkinter, `pillow`, `sounddevice`, `psutil`. Etiquetas Serato con `mutagen`.
+- Pruebas: `unittest`/`pytest` y `flake8`.
+
+## Arquitectura
+
+```
+scan:      archivo -> analyzer (BPM, rejilla, Camelot, intro/outro, frases) -> db.tracks
+           -> separator (Demucs, normalización conjunta) -> stems_cache + db.stems_cache
+build-mix: db -> sequencer (matriz de costes, vecino más cercano + 2-opt vectorizado) -> plan
+           -> mixer.StemMixer (2 pistas en RAM a la vez):
+              cues (Hot Cue in/out, fase por bombos) -> transitions (regla o red) -> dsp
+              -> quality (métricas por transición) -> limitador -> WAV/FLAC
+exports:   db + plan -> rekordbox.py (XML) / serato.py (copias etiquetadas)
+train:     brain_training mide las 4 estrategias largas por par y ajusta solo la capa final
+```
+
+La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms. El reproductor (`player.py`) tiene un hilo lector por archivo que llena un búfer de ~1 s; el callback de audio solo copia memoria y nunca lee del disco. Los hilos nunca tocan Tk: los ajustes se leen antes de lanzarlos (`_mixer_factory`) y el monitor de IA encola sus mensajes y los muestra en su `_tick`. Entrenar la red marca la app como ocupada.
+
+## Estructura
+
+```
+src/config.py           rutas y constantes (BPM, compases, modelos)
+src/db.py               esquema SQLite, migraciones por ALTER TABLE, upserts
+src/analyzer.py         ingesta, hash SHA-256, BPM refinado, Camelot, intro/outro
+src/separator.py        Demucs, elección de dispositivo, caché de stems
+src/openvino_demucs.py  red de HTDemucs en OpenVINO con STFT en CPU
+src/sequencer.py        costes Camelot/BPM/energía y orden del set
+src/mixer.py            StemMixer: render en streaming, preview, evaluate_strategies
+src/transitions.py      reglas de estrategia y render de las 5 transiciones
+src/cues.py             puntos de entrada/salida y refine_beatmatch
+src/dsp.py              time-stretch, filtros progresivos, fades, eco, limitador
+src/quality.py          métricas (pico, salto de volumen, graves, desfase)
+src/dj_brain.py         DeepDJTransitionNet, preentreno sintético, predicción
+src/brain_training.py   entrenamiento con pares reales y validación sin las canciones de cada par
+src/rekordbox.py        export a Rekordbox XML
+src/serato.py           copias con Serato Markers2/BeatGrid
+src/housekeeping.py     previsualizaciones temporales y comando clean
+src/main.py             CLI (argparse)
+src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
+tests/                  una suite por módulo (128 pruebas)
+MASTER_PROMPT.md        especificación original del proyecto
+roadmap.md              pendientes y resultados medidos
+```
+
+## Comandos
+
+```
+pip install -r requirements-dev.txt
+python -m src.main scan <carpeta> [--device openvino-gpu]
+python -m src.main build-mix salida.wav [--transition-bars 16]
+python -m src.main gui
+python -m pytest          # 128 pruebas, ~1 min
+python -m flake8 src tests
+```
+
+No hay build: es una aplicación de escritorio que se ejecuta con Python.
+
+## Convenciones y decisiones
+
+- Las pistas se identifican por SHA-256 del archivo; los stems se cachean por ese hash.
+- Si un archivo cambia de contenido en la misma ruta, su fila conserva el id, adopta el hash nuevo y pierde el registro de stems para volver a separarse (`DatabaseManager._reconcile_changed_path`).
+- Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
+- Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
+- Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
+- Los parámetros de la red (punto de swap, ducking, filtro) solo se aplican si la red está validada, `brain_decides` está activo, la estrategia la eligió la red (no un override ni el respaldo de las reglas) y además `params_validated`: en `train-brain` cada par se renderiza también con esos parámetros y deben ganar a los de por defecto en la estrategia que elige la red, en al menos 10 pares. No se ajustan con pares reales (vienen del preentrenamiento), por eso esa comparación no necesita validación cruzada.
+- `dj_brain.json` guarda `weights_sha256`: el informe solo valida los pesos con que se hizo. Si otro proceso reentrena o cambian los pesos en memoria, la red deja de contar como validada.
+- Si no hay ningún motor de time-stretch que conserve el tono (`pedalboard` o `pyrubberband` + `rubberband`), el render falla con `TimeStretchUnavailableError` y un mensaje claro. No se remuestrea, porque eso cambia el tono.
+- Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
+- `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
+- Secuenciador: 2-opt con la matriz completa de mejoras en numpy (sumas prefijas en ambos sentidos, porque el coste no es simétrico). ~0,3 s con 100 pistas y ~20 s con 300; la GUI lo calcula en su hilo principal, válido mientras la biblioteca no pase de unas 200 pistas.
+- `clean` solo borra carpetas con nombre SHA-256 que contengan únicamente WAV de stems (`housekeeping.is_stem_folder`), para no tocar nada ajeno si `--cache-dir` apunta mal.
+- La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere. La validación deja fuera las canciones de cada par: para cada A -> B se entrena con los pares que no tienen ni A ni B (con pares al azar, A -> C en el entrenamiento delataba A -> B). Hacen falta al menos 10 pares evaluados así. No hay `--folds`.
+- OpenVINO: la NPU se probó y se descartó (lenta e imprecisa).
+- Textos de código, comentarios y CLI en español.
+
+## Estado
+
+- Versión `1.0.1.0` (archivo `VERSION`), que se etiquetará `v1.0.1.0` al integrar en `main`. `src/__init__.py` sigue con `1.0.0` y la etiqueta `v1.0.0` es anterior a la regla de cuatro números.
+- 1.0.1.0: re-etiquetar archivos sin error, limitador con anticipación, secuenciador rápido, `clean` seguro, GUI y reproductor sin tocar Tk ni el disco desde hilos o el callback, error claro sin time-stretch, numeración de Serato según el set, parámetros de la red con validación propia y validación sin las canciones de cada par.
+- Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
+- Problemas conocidos:
+  - Los tests de GUI (`test_gui_app.py`) fallan de forma intermitente en Windows (~1 de cada 15 ejecuciones con 3 tests; más con más tests): Tcl a veces no lee `init.tcl` al crear otra instancia de `Tk()` en el mismo proceso. Ya pasaba antes de 1.0.1.0; repetir la ejecución. Conviene no añadir más tests que creen ventanas `Tk()` nuevas.
+  - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
+- Medición real (2026-12-31, 107 pares, 35 canciones, métricas v2): con pares al azar la red ganaba (0,476 frente a 0,456); sin las canciones de cada par pierde (0,450 frente a 0,456) y no queda validada. Los parámetros de la red mejoran `bass_swap` (+0,064) pero en las elecciones de la red solo ganan por 0,005: no se usan. El `dj_brain.json` antiguo no tiene `weights_sha256`, así que ya no cuenta como validado.
+- Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.

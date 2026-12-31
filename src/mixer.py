@@ -26,6 +26,7 @@ from src.config import (
     BEATS_PER_BAR,
     DEFAULT_TRANSITION_BARS,
     DRUM_ROLL_CUT_BARS,
+    MASTER_CEILING_DB,
 )
 from src.cues import (
     align_beat_transient,
@@ -38,7 +39,7 @@ from src.cues import (
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.dsp import (
     _ensure_stereo,
-    _equal_power_fades,
+    _linear_fade,
     apply_progressive_highpass,
     apply_progressive_lowpass,
     apply_tempo_ramp,
@@ -46,6 +47,7 @@ from src.dsp import (
     compute_vocal_ducking_envelope,
     fit_stem_gains,
     is_beatmatchable,
+    limit_peaks,
     soft_limit_master,
     stem_rms,
     time_stretch_stem,
@@ -89,6 +91,12 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+def _splice_fades(length: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fundidos lineales complementarios (suman 1) para los micro-empalmes."""
+    fade_in = _linear_fade(length, 0.0, 1.0)
+    return 1.0 - fade_in, fade_in
+
+
 @dataclass(frozen=True, slots=True)
 class TransitionDecision:
     """Registro de la estrategia elegida entre dos pistas consecutivas."""
@@ -98,9 +106,11 @@ class TransitionDecision:
     strategy: TransitionStrategy
     stretch_rate: float
     transition_bars: int
-    # Estrategia que sugiere DeepDJTransitionNet (solo informativa; no altera el audio).
+    # Estrategia que sugiere DeepDJTransitionNet (decide solo si está validada).
     brain_suggestion: str | None = None
     quality: TransitionQuality | None = None
+    # Parámetros de la red usados en el render; None si se usaron los de por defecto.
+    brain_params: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +192,32 @@ class StrategyEvaluation:
     rule_strategy: TransitionStrategy
     qualities: dict[TransitionStrategy, TransitionQuality]
     brain_features: tuple[np.ndarray, np.ndarray, np.ndarray]
+    # Parámetros que predijo la red (swap, ducking, filtro) y la calidad de cada
+    # estrategia renderizada con ellos; vacíos si no se pasó una red entrenada.
+    brain_params: tuple[float, float, float] | None = None
+    brain_param_qualities: dict[TransitionStrategy, TransitionQuality] = field(
+        default_factory=dict
+    )
+
+
+# Estrategias cuyo render usa algún parámetro de la red (`filter_sweep` y el corte, ninguno).
+BRAIN_PARAM_STRATEGIES: frozenset[str] = frozenset({"bass_swap", "stem_swap", "acapella_out"})
+
+
+def brain_render_params(prediction: Any) -> tuple[float, float, float]:
+    """(punto de swap, profundidad de ducking, intensidad de filtro) de una predicción."""
+    return (
+        float(prediction.swap_point),
+        float(prediction.ducking_depth),
+        float(prediction.filter_intensity),
+    )
+
+
+def _render_kwargs(params: tuple[float, float, float] | None) -> dict[str, float]:
+    if params is None:
+        return {}
+    swap, duck, filt = params
+    return {"swap_point_ratio": swap, "ducking_depth": duck, "filter_intensity": filt}
 
 
 class StemMixer:
@@ -214,6 +250,11 @@ class StemMixer:
             logger.warning(
                 "La red no superó la validación con transiciones reales; deciden las reglas."
             )
+        # Los parámetros de la red tienen su propia validación (`params_validated`):
+        # que elija bien la estrategia no dice nada de cómo suenan sus parámetros.
+        self.brain_params = bool(
+            self.brain_decides and getattr(brain, "params_validated", False)
+        )
 
     @staticmethod
     def _load_stems_from_cache(record: StemCacheRecord) -> tuple[dict[str, np.ndarray], int]:
@@ -271,7 +312,11 @@ class StemMixer:
         segments: list[np.ndarray],
         xfade_samples: int,
     ) -> np.ndarray:
-        """Une segmentos con un micro-crossfade (15ms) para eliminar clics en empalmes."""
+        """Une segmentos con un micro-crossfade lineal (15 ms) para evitar clics.
+
+        Lineal y no de potencia constante: los empalmes unen audio contiguo, y una
+        media ponderada nunca supera el mayor de los dos lados.
+        """
         if not segments:
             return np.zeros((2, 0), dtype=np.float32)
         if len(segments) == 1 or xfade_samples <= 1:
@@ -283,7 +328,7 @@ class StemMixer:
             if xf <= 1:
                 out = np.concatenate([out, seg], axis=1)
                 continue
-            fade_out, fade_in = _equal_power_fades(xf)
+            fade_out, fade_in = _splice_fades(xf)
             overlap = out[:, -xf:] * fade_out + seg[:, :xf] * fade_in
             out = np.concatenate([out[:, :-xf], overlap, seg[:, xf:]], axis=1)
         return out
@@ -516,8 +561,12 @@ class StemMixer:
         body_b: np.ndarray,
         master_sr: int,
         bpm_a: float,
+        params: tuple[float, float, float] | None = None,
     ) -> tuple[np.ndarray, int, TransitionQuality]:
-        """Renderiza la ventana con `strategy` y mide su calidad frente a los cuerpos."""
+        """Renderiza la ventana con `strategy` y mide su calidad frente a los cuerpos.
+
+        `params` (swap, ducking, filtro) sustituye los valores por defecto del cruce.
+        """
         b_len = body_b.shape[1]
         transition_audio = render_transition_window(
             windows.win_a,
@@ -528,6 +577,7 @@ class StemMixer:
             harmonic_compatible=analysis.harmonic_ok,
             bpm_a=bpm_a,
             transition_bars=windows.trans_bars,
+            **_render_kwargs(params),
         )
         is_cut = strategy == TransitionStrategy.DRUM_ROLL_CUT
         extra_b = min(windows.b_src_samples, b_len - windows.b_entry) if is_cut else (
@@ -576,8 +626,19 @@ class StemMixer:
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis,
             is_cut=strategy == TransitionStrategy.DRUM_ROLL_CUT,
         )
+        # Solo si decidió la red: con una estrategia forzada, con el respaldo de las
+        # reglas o con una estrategia que no usa parámetros, no se aplican.
+        uses_params = (
+            self.brain_params
+            and prediction is not None
+            and strategy_override is None
+            and brain_choice == strategy.value
+            and strategy.value in BRAIN_PARAM_STRATEGIES
+        )
+        params = brain_render_params(prediction) if uses_params else None
         transition_audio, next_offset, quality = self._render_and_measure(
-            strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
+            strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm,
+            params=params,
         )
 
         # Rampa suave de tempo (2 compases) de `stretch_rate` -> `1.0` tras la transición
@@ -602,6 +663,7 @@ class StemMixer:
             transition_bars=windows.trans_bars,
             brain_suggestion=brain_choice,
             quality=quality,
+            brain_params=params,
         )
         return windows.outro_start_idx, transition_audio, ramp_audio, next_offset, decision
 
@@ -610,12 +672,14 @@ class StemMixer:
         step_a: SequencedStep,
         step_b: SequencedStep,
         strategies: tuple[TransitionStrategy, ...] = LONG_STRATEGIES,
+        brain: Any | None = None,
     ) -> StrategyEvaluation | None:
         """Renderiza el cruce A -> B con cada estrategia larga y mide cada resultado.
 
         Las ventanas (con su time-stretch) se preparan una sola vez y se comparten.
         Devuelve None si el tempo no se puede cuadrar, porque entonces solo cabe
-        `drum_roll_cut` y no hay nada que comparar.
+        `drum_roll_cut` y no hay nada que comparar. Con `brain` entrenada, cada
+        estrategia se mide también con los parámetros que predice la red.
         """
         stems_a, body_a, master_sr = self._load_calibrated_track(step_a)
         stems_b, body_b, _ = self._load_calibrated_track(step_b)
@@ -628,16 +692,31 @@ class StemMixer:
         windows = self._prepare_windows(
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis, is_cut=False
         )
-        qualities = {
-            strategy: self._render_and_measure(
-                strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
-            )[2]
-            for strategy in strategies
-        }
+
+        def measure(
+            params: tuple[float, float, float] | None,
+        ) -> dict[TransitionStrategy, TransitionQuality]:
+            return {
+                strategy: self._render_and_measure(
+                    strategy, windows, analysis, body_a, body_b, master_sr,
+                    step_a.track.bpm, params=params,
+                )[2]
+                for strategy in strategies
+            }
+
+        prediction = None
+        if brain is not None:
+            try:
+                prediction = brain.predict(*analysis.brain_features)
+            except Exception as exc:  # la red nunca debe romper una medición
+                logger.warning("DeepDJTransitionNet no pudo predecir parámetros: %s", exc)
+        params = None if prediction is None else brain_render_params(prediction)
         return StrategyEvaluation(
             rule_strategy=analysis.rule_strategy,
-            qualities=qualities,
+            qualities=measure(None),
             brain_features=analysis.brain_features,
+            brain_params=params,
+            brain_param_qualities={} if params is None else measure(params),
         )
 
     def render_mix(
@@ -670,6 +749,7 @@ class StemMixer:
         xfade_samples = max(1, int(0.015 * master_sr))
         pending_tail: np.ndarray | None = None
         master_peak = -180.0
+        limiter_db = 0.0
 
         with sf.SoundFile(
             str(out_path),
@@ -679,6 +759,12 @@ class StemMixer:
             subtype=subtype,
         ) as writer:
 
+            def emit(block: np.ndarray) -> None:
+                """Escribe en disco y mide el pico de lo que de verdad se escribe."""
+                nonlocal master_peak
+                master_peak = max(master_peak, peak_dbfs(block))
+                writer.write(block.T)
+
             def write_segment(
                 audio: np.ndarray,
                 t_a: TrackMetadata,
@@ -687,24 +773,27 @@ class StemMixer:
                 is_trans: bool = False,
                 source_start_sample: int = 0,
             ) -> None:
-                nonlocal cursor_samples, pending_tail, master_peak
+                nonlocal cursor_samples, pending_tail, limiter_db
                 seg_len = audio.shape[1]
                 if seg_len <= 0:
                     return
 
-                limited = soft_limit_master(audio, master_sr, ceiling_db=-1.0)
-                master_peak = max(master_peak, peak_dbfs(limited))
+                # El release del limitador continúa desde el segmento anterior.
+                limited, limiter_db = limit_peaks(
+                    audio, master_sr, ceiling_db=MASTER_CEILING_DB,
+                    initial_attenuation_db=limiter_db,
+                )
                 if pending_tail is not None:
                     xf = min(xfade_samples, pending_tail.shape[1], limited.shape[1] // 4)
                     if xf > 1:
-                        fade_out, fade_in = _equal_power_fades(xf)
+                        fade_out, fade_in = _splice_fades(xf)
                         overlap = pending_tail[:, -xf:] * fade_out + limited[:, :xf] * fade_in
                         if pending_tail.shape[1] > xf:
-                            writer.write(pending_tail[:, :-xf].T)
-                        writer.write(overlap.T)
+                            emit(pending_tail[:, :-xf])
+                        emit(overlap)
                         limited = limited[:, xf:]
                     else:
-                        writer.write(pending_tail.T)
+                        emit(pending_tail)
                     pending_tail = None
 
                 start_s = round(cursor_samples / float(master_sr), 3)
@@ -723,7 +812,7 @@ class StemMixer:
                 )
 
                 if limited.shape[1] > xfade_samples:
-                    writer.write(limited[:, :-xfade_samples].T)
+                    emit(limited[:, :-xfade_samples])
                     pending_tail = limited[:, -xfade_samples:]
                 else:
                     pending_tail = limited
@@ -803,7 +892,7 @@ class StemMixer:
                     )
 
             if pending_tail is not None and pending_tail.shape[1] > 0:
-                writer.write(pending_tail.T)
+                emit(pending_tail)
 
         duration_sec = round(cursor_samples / float(master_sr), 3)
         return MixRenderResult(
@@ -875,7 +964,7 @@ class StemMixer:
 
         raw_segments = [p[0] for p in parts if p[0].shape[1] > 0]
         full = self._concat_with_micro_xfade(raw_segments, max(1, int(0.015 * master_sr)))
-        mastered = soft_limit_master(full, master_sr, ceiling_db=-1.0)
+        mastered = soft_limit_master(full, master_sr, ceiling_db=MASTER_CEILING_DB)
 
         timeline: list[TimelineSegment] = []
         cursor = 0

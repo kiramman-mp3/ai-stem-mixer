@@ -16,11 +16,13 @@ from src.config import (
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
     DEFAULT_TRANSITION_BARS,
+    DRUM_ROLL_CUT_BARS,
     MAX_BPM,
     MIN_BPM,
 )
 from src.db import DatabaseManager
 from src.housekeeping import find_cleanup_targets, remove_targets
+from src.dsp import TimeStretchUnavailableError
 from src.mixer import MixRenderResult, StemMixer
 from src.separator import StemSeparator, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer
@@ -95,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TRANSITION_BARS,
         help=(
             "Compases de las transiciones largas (por defecto "
-            f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura 2."
+            f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura {DRUM_ROLL_CUT_BARS}."
         ),
     )
     mix_cmd.add_argument(
@@ -129,9 +131,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=ALLOWED_TRANSITION_BARS,
         default=DEFAULT_TRANSITION_BARS,
         help=f"Compases de las transiciones medidas (por defecto {DEFAULT_TRANSITION_BARS}).",
-    )
-    train_cmd.add_argument(
-        "--folds", type=int, default=5, help="Particiones de la validación cruzada."
     )
 
     rb_cmd = subparsers.add_parser(
@@ -246,8 +245,19 @@ def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
         )
         return 1
 
+    start_id = args.start_track_id
+    if start_id is not None and all(t.id != start_id for t in ready_tracks):
+        known = any(t.id == start_id for t in tracks)
+        reason = (
+            "aún no tiene stems separados; ejecuta `scan` sin --skip-stems"
+            if known
+            else "no existe; mira los ID con `status`"
+        )
+        print(f"Error: la pista inicial con ID {start_id} {reason}.", file=sys.stderr)
+        return 1
+
     sequencer = PlaylistSequencer()
-    plan = sequencer.sequence(ready_tracks, start_track_id=args.start_track_id)
+    plan = sequencer.sequence(ready_tracks, start_track_id=start_id)
 
     print(f"[build-mix] Secuencia calculada ({len(plan)} pistas):")
     for step in plan:
@@ -330,7 +340,12 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
 
 def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     """Ejecuta `train-brain`: mide pares reales, valida y guarda la red."""
-    from src.brain_training import choose_pairs, collect_samples, train_on_real
+    from src.brain_training import (
+        MIN_TRAINING_PAIRS,
+        choose_pairs,
+        collect_samples,
+        train_on_real,
+    )
     from src.dj_brain import DJBrainService
 
     tracks = [t for t in db.list_tracks() if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))]
@@ -342,15 +357,17 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     print(f"[train-brain] Midiendo {len(pairs)} pares ({args.transition_bars} compases)...")
     mixer = StemMixer(db, transition_bars=args.transition_bars)
     cache = Path(args.db).resolve().parent / "brain_dataset.npz"
-    samples = collect_samples(mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"))
-    if len(samples) < args.folds:
+    service = DJBrainService()
+    samples = collect_samples(
+        mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"), brain=service
+    )
+    if len(samples) < MIN_TRAINING_PAIRS:
         print(
-            f"Error: solo se midieron {len(samples)} pares; hacen falta {args.folds}.",
+            f"Error: solo se midieron {len(samples)} pares; hacen falta {MIN_TRAINING_PAIRS}.",
             file=sys.stderr,
         )
         return 1
-    service = DJBrainService()
-    report = train_on_real(service, samples, folds=args.folds, on_progress=print)
+    report = train_on_real(service, samples, on_progress=print)
     print(f"[train-brain] {report.summary}")
     print(f"[train-brain] Pesos e informe en {service.weights_path} y {service.metadata_path}")
     return 0
@@ -493,10 +510,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "scan":
         return handle_scan(args, db)
-    if args.command == "build-mix":
-        return handle_build_mix(args, db)
-    if args.command == "train-brain":
-        return handle_train_brain(args, db)
+    try:
+        if args.command == "build-mix":
+            return handle_build_mix(args, db)
+        if args.command == "train-brain":
+            return handle_train_brain(args, db)
+    except TimeStretchUnavailableError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if args.command == "export-rekordbox":
         return handle_export_rekordbox(args, db)
     if args.command == "export-serato":

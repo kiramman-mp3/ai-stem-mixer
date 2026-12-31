@@ -115,8 +115,11 @@ def write_serato_tags(path: Path, track: TrackMetadata) -> None:
         raise ValueError(f"Formato sin etiquetas Serato: {path.suffix}")
 
 
-def _safe_name(position: int, file_name: str) -> str:
-    return f"{position:02d} - " + re.sub(r'[<>:"/\\|?*]', "_", file_name)
+def _safe_name(position: int, file_name: str, total: int = 99) -> str:
+    """Prefija la posición con el ancho del set (01..99, 001..999) para que el
+    orden alfabético del explorador o de Serato coincida con el del set."""
+    width = max(2, len(str(total)))
+    return f"{position:0{width}d} - " + re.sub(r'[<>:"/\\|?*]', "_", file_name)
 
 
 def export_serato_copies(
@@ -142,7 +145,7 @@ def export_serato_copies(
         if source.suffix.lower() not in TAGGABLE_SUFFIXES:
             warnings.append(f"{source.name}: Serato no guarda cues en {source.suffix}; se omite.")
             continue
-        target = out_dir / _safe_name(position, source.name)
+        target = out_dir / _safe_name(position, source.name, len(tracks))
         if target.resolve() in originals:
             warnings.append(f"{target.name}: es una canción de la biblioteca; no se sobrescribe.")
             continue

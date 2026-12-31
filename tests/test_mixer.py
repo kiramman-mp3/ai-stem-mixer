@@ -138,7 +138,22 @@ class _StubBrain:
 
     def predict(self, *_args: object) -> SimpleNamespace:
         self.calls += 1
-        return SimpleNamespace(strategy_name=self.suggestion)
+        return SimpleNamespace(
+            strategy_name=self.suggestion,
+            swap_point=0.45,
+            ducking_depth=0.7,
+            filter_intensity=0.4,
+        )
+
+
+class _ValidatedBrain(_StubBrain):
+    """Red falsa con la estrategia validada y, según el caso, sus parámetros."""
+
+    validated = True
+
+    def __init__(self, suggestion: str, params_validated: bool) -> None:
+        super().__init__(suggestion)
+        self.params_validated = params_validated
 
 
 class TestMixer(unittest.TestCase):
@@ -196,6 +211,58 @@ class TestMixer(unittest.TestCase):
         limited = soft_limit_master(loud, sr, ceiling_db=-0.5)
         ceiling = float(10.0 ** (-0.5 / 20.0))
         self.assertLessEqual(float(np.max(np.abs(limited))), ceiling + 1e-4)
+
+    def test_soft_limit_master_leaves_signal_below_ceiling_untouched(self) -> None:
+        # El limitador anterior saturaba todo lo que pasaba de −3,5 dBFS.
+        sr = 44100
+        t = np.arange(sr, dtype=np.float32) / sr
+        tone = 0.88 * np.sin(2 * np.pi * 440 * t)
+        stereo = np.vstack([tone, tone]).astype(np.float32)
+        np.testing.assert_array_equal(soft_limit_master(stereo, sr, ceiling_db=-1.0), stereo)
+
+    def test_limit_peaks_carries_release_across_blocks(self) -> None:
+        from src.dsp import limit_peaks
+
+        sr = 44100
+        quiet = np.full((2, sr), 0.3, dtype=np.float32)
+        out, state = limit_peaks(quiet, sr, initial_attenuation_db=6.0, release_db_per_sec=30.0)
+        # Empieza atenuado ~6 dB y se recupera a 30 dB/s, sin saltar a 0 dB.
+        self.assertAlmostEqual(float(out[0, 0]), 0.3 * 10 ** (-6.0 / 20.0), places=3)
+        self.assertTrue(np.all(np.diff(out[0]) >= -1e-7))
+        np.testing.assert_array_equal(out[:, sr // 2:], quiet[:, sr // 2:])
+        self.assertEqual(state, 0.0)
+
+    def test_splices_never_exceed_the_louder_side(self) -> None:
+        from src.mixer import _splice_fades
+
+        fade_out, fade_in = _splice_fades(661)
+        np.testing.assert_allclose(fade_out + fade_in, 1.0, atol=1e-6)
+        ceiling = float(10.0 ** (-1.0 / 20.0))
+        a = np.full((2, 3000), ceiling, dtype=np.float32)
+        joined = StemMixer._concat_with_micro_xfade([a, a.copy()], 661)
+        self.assertLessEqual(float(np.max(np.abs(joined))), ceiling + 1e-6)
+
+    def test_soft_limit_master_ramps_gain_and_keeps_stereo_image(self) -> None:
+        sr = 44100
+        t = np.arange(sr, dtype=np.float64) / sr
+        base = 0.4 * np.sin(2 * np.pi * 60 * t)
+        base[sr // 2:sr // 2 + 200] += 1.5  # golpe aislado muy por encima del techo
+        stereo = np.vstack([base, 0.5 * base]).astype(np.float32)
+        out = soft_limit_master(stereo, sr, ceiling_db=-1.0)
+
+        ceiling = float(10.0 ** (-1.0 / 20.0))
+        self.assertLessEqual(float(np.max(np.abs(out))), ceiling + 1e-6)
+        np.testing.assert_allclose(out[1], 0.5 * out[0], atol=1e-6)
+        # La ganancia empieza a bajar antes del golpe (anticipación) y no salta.
+        hit = sr // 2
+        before = out[0, hit - 400:hit - 300] / stereo[0, hit - 400:hit - 300]
+        self.assertTrue(np.all(before > 0.99))
+        idx = np.flatnonzero(np.abs(stereo[0]) > 0.05)
+        gain = out[0, idx] / stereo[0, idx]
+        neighbours = np.diff(idx) == 1  # solo muestras contiguas
+        self.assertLess(float(np.max(np.abs(np.diff(gain)[neighbours]))), 0.01)
+        # Lejos del golpe, la señal vuelve a quedar intacta.
+        np.testing.assert_array_equal(out[:, -sr // 4:], stereo[:, -sr // 4:])
 
     def test_render_all_three_strategies(self) -> None:
         sr = 8000
@@ -320,6 +387,10 @@ class TestMixer(unittest.TestCase):
             self.assertIsNotNone(res.master_peak_dbfs)
             assert res.master_peak_dbfs is not None
             self.assertLessEqual(res.master_peak_dbfs, -0.9)  # techo del limitador: -1 dBFS
+            # El pico informado es el del archivo escrito, empalmes incluidos.
+            written, _ = sf.read(str(out_wav), dtype="float64", always_2d=True)
+            written_peak = 20.0 * np.log10(float(np.max(np.abs(written))))
+            self.assertAlmostEqual(res.master_peak_dbfs, written_peak, delta=0.05)
             self.assertGreater(res.duration_sec, 10.0)
             # stem_gains debe haberse cacheado en SQLite
             rec1 = db.get_stems_by_hash("h_1")
@@ -348,6 +419,47 @@ class TestMixer(unittest.TestCase):
             audio_plain, _ = sf.read(str(plain.output_path))
             audio_advised, _ = sf.read(str(advised.output_path))
             np.testing.assert_array_equal(audio_plain, audio_advised)
+
+    def test_validated_brain_params_shape_the_audio_only_when_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root)
+            renders = {}
+            for name, params_ok in (("off", False), ("on", True)):
+                mixer = StemMixer(
+                    db, brain=_ValidatedBrain("bass_swap", params_ok), brain_decides=True
+                )
+                renders[name] = mixer.render_mix(steps, root / f"{name}.wav")
+            self.assertEqual(renders["on"].transitions[0].strategy, TransitionStrategy.BASS_SWAP)
+            self.assertIsNone(renders["off"].transitions[0].brain_params)
+            self.assertEqual(renders["on"].transitions[0].brain_params, (0.45, 0.7, 0.4))
+            audio_off, _ = sf.read(str(renders["off"].output_path))
+            audio_on, _ = sf.read(str(renders["on"].output_path))
+            self.assertEqual(audio_off.shape, audio_on.shape)
+            self.assertFalse(np.allclose(audio_off, audio_on))
+
+            # Si el usuario fuerza la estrategia, decide él: sin parámetros de la red.
+            forced = StemMixer(
+                db, brain=_ValidatedBrain("bass_swap", True), brain_decides=True
+            ).render_mix(
+                steps,
+                root / "forced.wav",
+                strategy_overrides={
+                    (steps[0].track.file_hash, steps[1].track.file_hash):
+                        TransitionStrategy.BASS_SWAP
+                },
+            )
+            self.assertEqual(forced.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
+            self.assertIsNone(forced.transitions[0].brain_params)
+
+            # La red propone un corte en un par que cuadra: deciden las reglas, sin parámetros.
+            fallback = StemMixer(
+                db, brain=_ValidatedBrain("drum_roll_cut", True), brain_decides=True
+            ).render_mix(steps, root / "fallback.wav")
+            self.assertNotEqual(
+                fallback.transitions[0].strategy, TransitionStrategy.DRUM_ROLL_CUT
+            )
+            self.assertIsNone(fallback.transitions[0].brain_params)
 
     def test_transition_bars_are_configurable(self) -> None:
         sr = 8000
@@ -426,6 +538,30 @@ class TestMixer(unittest.TestCase):
         new_entry, new_rate = refine_beatmatch(drums_a, drums_b, entry, 1.0, sr, 120.0)
         self.assertAlmostEqual(new_rate, 120.0 / 120.5, delta=0.0006)
         self.assertLess(offset_after(new_entry, new_rate), 8.0)
+
+    def test_time_stretch_fails_clearly_instead_of_resampling(self) -> None:
+        import builtins
+        from unittest.mock import patch
+
+        from src.dsp import TimeStretchUnavailableError, time_stretch_stem
+
+        real_import = builtins.__import__
+
+        def no_pedalboard(name: str, *args: object, **kwargs: object) -> object:
+            if name == "pedalboard":
+                raise ImportError("sin pedalboard")
+            return real_import(name, *args, **kwargs)
+
+        audio = np.zeros((2, 4410), dtype=np.float32)
+        with patch("builtins.__import__", no_pedalboard), patch(
+            "src.dsp.shutil.which", return_value=None
+        ):
+            with self.assertRaises(TimeStretchUnavailableError) as ctx:
+                time_stretch_stem(audio, 44100, 1.03)
+            # Sin cambio de tempo no hace falta ningún motor.
+            self.assertEqual(time_stretch_stem(audio, 44100, 1.0).shape[1], 4410)
+        self.assertIn("pedalboard", str(ctx.exception))
+        self.assertIn("rubberband", str(ctx.exception))
 
     def test_time_stretch_keeps_beat_timing(self) -> None:
         from src.dsp import time_stretch_stem

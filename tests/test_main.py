@@ -137,6 +137,30 @@ class TestCLI(unittest.TestCase):
             data = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(data["transitions"], [])
 
+    def test_build_mix_rejects_start_track_without_stems_or_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            # Una pista analizada pero sin stems todavía.
+            pending = db.get_track_by_hash("hash_b.wav")
+            assert pending is not None
+            pending_id = db.upsert_track(dataclasses.replace(
+                pending, file_hash="hash_c", file_path=str(root / "c.wav"), file_name="c.wav"
+            ))
+            out_wav = root / "set.wav"
+            for start_id, expected in ((pending_id, "stems"), (999, "no existe")):
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    rc = main([
+                        "--db", str(db_path), "build-mix", str(out_wav),
+                        "--start-track-id", str(start_id),
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertIn(expected, err.getvalue())
+
     def test_build_mix_transition_bars_option(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -199,6 +223,26 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(main(["--db", str(db_path), "set-bpm", ".wav", "134"]), 1)
                 self.assertEqual(main(["--db", str(db_path), "set-bpm", "Otra", "400"]), 1)
 
+    def test_train_brain_stops_clearly_without_time_stretch(self) -> None:
+        from src.dsp import TimeStretchUnavailableError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            boom = TimeStretchUnavailableError("sin motor de time-stretch")
+            with ExitStack() as stack:
+                stack.enter_context(patch("src.brain_training.collect_samples", side_effect=boom))
+                stack.enter_context(patch("src.dj_brain.DJBrainService"))
+                err = io.StringIO()
+                stack.enter_context(redirect_stderr(err))
+                with redirect_stdout(io.StringIO()):
+                    rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 1)
+            self.assertIn("sin motor de time-stretch", err.getvalue())
+
     def test_train_brain_command_measures_and_reports(self) -> None:
         from src.brain_training import RealTrainingReport
 
@@ -208,7 +252,7 @@ class TestCLI(unittest.TestCase):
             db = DatabaseManager(db_path)
             _seed_track_with_stems(db, root, "a.wav")
             _seed_track_with_stems(db, root, "b.wav")
-            report = RealTrainingReport(12, 5, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
+            report = RealTrainingReport(12, 12, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
             with ExitStack() as stack:
                 col = stack.enter_context(
                     patch("src.brain_training.collect_samples", return_value=[object()] * 12)

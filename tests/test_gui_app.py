@@ -4,6 +4,7 @@ import tempfile
 import tkinter as tk
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.settings import AppSettings, load_settings, save_settings
 
@@ -33,6 +34,53 @@ class GuiAppSmokeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.app._on_close()
         self._tmp.cleanup()
+
+    def test_training_locks_the_app_and_monitor_only_queues(self) -> None:
+        # Un solo test (una ventana Tk) para no sumar instancias: ver CONTEXTO.md.
+        messages: list[str] = []
+        started: list[object] = []
+
+        class FakeThread:
+            """Registra el hilo sin lanzarlo: crear hilos reales entre varias
+            instancias de Tk en un mismo proceso hace fallar a Tcl en Windows."""
+
+            def __init__(self, target: object, args: tuple = (), daemon: bool = False) -> None:
+                self.target = target
+
+            def start(self) -> None:
+                started.append(self.target)
+
+        with patch.object(self.app, "_train_brain_worker") as worker, patch(
+            "src.gui.threading.Thread", FakeThread
+        ):
+            self.app._set_busy(True, "Analizando…")
+            self.app._run_train_brain(messages.append)
+            self.assertEqual(started, [])
+            self.assertIn("Espera", messages[-1])
+
+            self.app._set_busy(False)
+            self.app._run_train_brain(messages.append)
+            self.assertTrue(self.app._busy)  # bloqueada mientras entrena
+            self.assertEqual(started, [worker])
+
+        for kind in ("brain_trained", "brain_failed"):
+            self.app._set_busy(True)
+            self.app._events.put((kind, "fallo de prueba"))
+            self.app._poll_ui_loop()
+            self.assertFalse(self.app._busy, kind)
+
+        # El monitor: lo que llaman los hilos solo encola; Tk lo muestra en _tick.
+        from src.nn_monitor import NeuralNetworkMonitorWindow
+
+        win = NeuralNetworkMonitorWindow(self.app.root, self.app._get_nn_monitor_state)
+        try:
+            # Lo que llaman los hilos de trabajo: solo encola, no toca Tk.
+            win._set_verify_msg("desde un hilo")
+            self.assertNotEqual(win.verify_var.get(), "desde un hilo")
+            win._drain_messages()
+            self.assertEqual(win.verify_var.get(), "desde un hilo")
+        finally:
+            win._on_close()
 
     def test_pages_and_empty_library_state(self) -> None:
         for page in ("home", "library", "mix", "listen", "export", "settings"):

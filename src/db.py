@@ -258,6 +258,7 @@ class DatabaseManager:
             analyzed_at,
         )
         with self.connect() as conn:
+            self._reconcile_changed_path(conn, track.file_hash, track.file_path)
             conn.execute(sql, params)
             row = conn.execute(
                 "SELECT id FROM tracks WHERE file_hash = ?;",
@@ -265,6 +266,40 @@ class DatabaseManager:
             ).fetchone()
             assert row is not None
             return int(row["id"])
+
+    @staticmethod
+    def _reconcile_changed_path(conn: sqlite3.Connection, file_hash: str, file_path: str) -> None:
+        """Prepara la fila de `file_path` cuando su archivo cambió de contenido.
+
+        Editar las etiquetas de una canción cambia su hash pero no su ruta. Sin
+        esto, el upsert por hash intentaría insertar una fila nueva con una ruta
+        que ya existe y fallaría con `IntegrityError`.
+
+        * Si ningún otro registro tiene el hash nuevo, la fila conserva su id y
+          adopta el hash nuevo.
+        * Si otro registro ya tiene ese hash (el archivo quedó idéntico a otra
+          pista), la fila de la ruta sobra y se borra.
+
+        Los stems de la fila de la ruta eran del contenido anterior, así que su
+        registro se borra (en el primer caso, para volver a separar). Los stems
+        del otro registro ya corresponden al hash nuevo y se conservan. Las
+        carpetas en disco que quedan huérfanas las recoge `clean`.
+        """
+        stale = conn.execute(
+            "SELECT id, file_hash FROM tracks WHERE file_path = ?;", (file_path,)
+        ).fetchone()
+        if stale is None or stale["file_hash"] == file_hash:
+            return
+        conn.execute("DELETE FROM stems_cache WHERE track_id = ?;", (stale["id"],))
+        owner = conn.execute(
+            "SELECT id FROM tracks WHERE file_hash = ?;", (file_hash,)
+        ).fetchone()
+        if owner is None:
+            conn.execute(
+                "UPDATE tracks SET file_hash = ? WHERE id = ?;", (file_hash, stale["id"])
+            )
+        else:
+            conn.execute("DELETE FROM tracks WHERE id = ?;", (stale["id"],))
 
     def get_track_by_hash(self, file_hash: str) -> TrackMetadata | None:
         with self.connect() as conn:
@@ -288,7 +323,12 @@ class DatabaseManager:
         return [_row_to_track(row) for row in rows]
 
     def upsert_stems_cache(self, record: StemCacheRecord) -> int:
-        """Inserta o actualiza el registro de stems cacheados para una pista."""
+        """Inserta o actualiza el registro de stems cacheados para una pista.
+
+        Un registro nuevo describe stems recién escritos, así que sus ganancias
+        sustituyen a las guardadas (normalmente `None`, para recalcularlas): las
+        anteriores se ajustaron a otros stems.
+        """
         created_at = record.created_at or _utc_now_iso()
         stem_gains_json = (
             json.dumps(record.stem_gains) if record.stem_gains is not None else None
@@ -309,7 +349,7 @@ class DatabaseManager:
             other_path = excluded.other_path,
             sample_rate = excluded.sample_rate,
             normalized_peak_db = excluded.normalized_peak_db,
-            stem_gains_json = COALESCE(excluded.stem_gains_json, stems_cache.stem_gains_json),
+            stem_gains_json = excluded.stem_gains_json,
             created_at = excluded.created_at;
         """
         params = (

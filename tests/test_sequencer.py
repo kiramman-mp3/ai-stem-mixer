@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+import time
 import unittest
 
 from src.db import TrackMetadata
@@ -10,6 +12,7 @@ from src.sequencer import (
     bpm_transition_cost,
     camelot_distance,
     compute_energy_level,
+    evaluate_transition,
     parse_camelot,
 )
 
@@ -76,6 +79,39 @@ class TestSequencer(unittest.TestCase):
             assert step.incoming_edge is not None
             self.assertTrue(step.incoming_edge.bpm_within_limit)
             self.assertTrue(step.incoming_edge.harmonic_compatible)
+
+    def _random_library(self, n: int, seed: int) -> list[TrackMetadata]:
+        rng = random.Random(seed)
+        return [
+            _make_track(
+                i + 1,
+                rng.uniform(88.0, 132.0),
+                f"{rng.randint(1, 12)}{rng.choice('AB')}",
+                rms=rng.uniform(0.05, 0.3),
+            )
+            for i in range(n)
+        ]
+
+    def test_sequence_is_a_two_opt_local_optimum(self) -> None:
+        tracks = self._random_library(12, seed=7)
+        plan = PlaylistSequencer().sequence(tracks)
+        order = [s.track for s in plan]
+
+        def cost(seq: list[TrackMetadata]) -> float:
+            return sum(evaluate_transition(a, b).cost for a, b in zip(seq, seq[1:]))
+
+        base = cost(order)
+        for i in range(len(order) - 1):
+            for j in range(i + 1, len(order)):
+                flipped = order[:i] + order[i:j + 1][::-1] + order[j + 1:]
+                self.assertGreaterEqual(cost(flipped), base - 1e-9, (i, j))
+
+    def test_sequence_of_100_tracks_is_fast(self) -> None:
+        # Antes tardaba ~16 s y congelaba la GUI, que lo ejecuta en su hilo.
+        tracks = self._random_library(100, seed=2)
+        started = time.perf_counter()
+        PlaylistSequencer().sequence(tracks)
+        self.assertLess(time.perf_counter() - started, 5.0)
 
 
 if __name__ == "__main__":

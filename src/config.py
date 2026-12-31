@@ -16,6 +16,8 @@ MAX_BPM: float = 165.0
 BEATS_PER_BAR: int = 4
 # Diferencia máxima de tempo que se corrige con time-stretch (6%, como pide la guía).
 BEATMATCH_TOLERANCE: float = 0.06
+# Techo del limitador del bus master.
+MASTER_CEILING_DB: float = -1.0
 
 # Longitud de las transiciones largas (bass_swap, stem_swap, acapella_out, filter_sweep).
 # La guía pide 16 compases con el intercambio de bajo en el golpe del compás 17.

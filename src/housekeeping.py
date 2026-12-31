@@ -8,11 +8,13 @@ las encuentra, junto con las carpetas de stems cuyo hash ya no está en la base.
 
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.config import STEM_NAMES
 from src.db import DatabaseManager
 
 PREVIEW_DIR: Path = Path(tempfile.gettempdir()) / "ai-stem-mixer"
@@ -21,6 +23,23 @@ LEGACY_PREVIEW_FILES: tuple[str, ...] = (
     "live_seek.wav",
     "transition_preview.wav",
 )
+
+
+_SHA256_NAME = re.compile(r"[0-9a-f]{64}")
+_STEM_FILES = frozenset(f"{name}.wav" for name in STEM_NAMES)
+
+
+def is_stem_folder(path: Path) -> bool:
+    """True si `path` tiene la forma de una carpeta de stems de la caché.
+
+    El nombre debe ser un SHA-256 en hexadecimal y dentro solo puede haber los
+    WAV de los stems. Así `clean` no borra nada ajeno aunque `--cache-dir`
+    apunte por error a otra carpeta.
+    """
+    if not path.is_dir() or not _SHA256_NAME.fullmatch(path.name):
+        return False
+    entries = list(path.iterdir())
+    return bool(entries) and all(e.is_file() and e.name in _STEM_FILES for e in entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +84,7 @@ def find_cleanup_targets(
     if stems_cache_dir.is_dir():
         known = {t.file_hash for t in db.list_tracks()}
         for path in sorted(stems_cache_dir.iterdir()):
-            if path.is_dir() and path.name not in known:
+            if path.name not in known and is_stem_folder(path):
                 targets.append(
                     CleanupTarget(path, "stems de una pista que ya no está en la base", _size(path))
                 )
