@@ -232,13 +232,19 @@ def downbeat_phase_scores(
 
 
 def choose_downbeat_phase(scores: np.ndarray, min_margin: float = DOWNBEAT_MIN_MARGIN) -> int:
-    """Desfase con mejor puntuación, o 0 si no gana con un margen claro."""
-    order = np.argsort(scores)[::-1]
-    if len(order) < 2 or not np.isfinite(scores[order[0]]):
+    """Desfase con mejor puntuación, salvo que el 0 (el primer beat) esté a menos
+    de `min_margin` de él: entonces se mantiene el 0.
+
+    Si empatan dos desfases fuertes (bombo en el 1 y en el 3 tras una anacrusa)
+    y el 0 está claramente por debajo, se elige uno de los fuertes: caer en el 3
+    es medio compás de error, pero volver al 0 sería caer en un tiempo débil.
+    """
+    if len(scores) < 2 or not np.all(np.isfinite(scores)):
         return 0
-    if scores[order[0]] - scores[order[1]] < min_margin:
+    best = int(np.argmax(scores))
+    if scores[best] - scores[0] < min_margin:
         return 0
-    return int(order[0])
+    return best
 
 
 def _beat_features(
@@ -266,23 +272,26 @@ def _beat_features(
     try:
         import librosa
 
+        hop_c = 512
         chroma = librosa.feature.chroma_stft(
-            y=np.asarray(y, dtype=np.float32), sr=sr, hop_length=512
+            y=np.asarray(y, dtype=np.float32), sr=sr, hop_length=hop_c
         )
-        beat_frames = np.clip(
-            librosa.time_to_frames(beats, sr=sr, hop_length=512), 0, chroma.shape[1] - 1
+        n_frames = chroma.shape[1]
+        starts = np.clip(np.round(beats * sr / hop_c).astype(int), 0, max(0, n_frames - 1))
+        ends = np.append(starts[1:], n_frames)
+        # Tramo de cada beat: desde su trama hasta la del siguiente (al menos una).
+        segs = np.stack(
+            [chroma[:, a:max(a + 1, e)].mean(axis=1) for a, e in zip(starts, ends)], axis=1
         )
-        synced = librosa.util.sync(chroma, beat_frames, aggregate=np.mean)
-        # synced[:, k] es el tramo entre beat_frames[k-1] y beat_frames[k]; con
-        # el borde inicial añadido por `sync`, el tramo que empieza en el beat i
-        # es synced[:, i + 1].
-        segs = synced[:, 1:1 + beats.size]
-        if segs.shape[1] == beats.size:
-            norm = segs / (np.linalg.norm(segs, axis=0, keepdims=True) + 1e-9)
-            change = np.ones(beats.size)
-            change[1:] = 1.0 - np.sum(norm[:, 1:] * norm[:, :-1], axis=0)
-            change[0] = float(np.mean(change[1:])) if beats.size > 1 else 1.0
-            harmonic = change
+        norms = np.linalg.norm(segs, axis=0)
+        unit = segs / np.maximum(norms, 1e-9)
+        change = np.zeros(beats.size)
+        similarity = np.sum(unit[:, 1:] * unit[:, :-1], axis=0)
+        # Entre tramos en silencio no hay cambio de armonía (no cuenta como 1).
+        audible = (norms[1:] > 1e-6) & (norms[:-1] > 1e-6)
+        change[1:] = np.where(audible, 1.0 - similarity, 0.0)
+        change[0] = float(np.mean(change[1:])) if beats.size > 1 else 0.0
+        harmonic = change
     except Exception:  # sin librosa o con un audio raro, basta el bombo
         harmonic = None
     return kick, harmonic

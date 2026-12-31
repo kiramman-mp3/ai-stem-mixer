@@ -244,6 +244,17 @@ class TestDownbeatPhase(unittest.TestCase):
         self.assertEqual(int(np.argmax(scores)), 2)
         self.assertEqual(choose_downbeat_phase(scores), 2)
 
+    def test_tie_between_strong_beats_does_not_fall_back_to_weak_beat(self) -> None:
+        # Anacrusa con bombo igual en el 1 y el 3: el 0 y el 2 son tiempos débiles.
+        scores = downbeat_phase_scores(np.tile([0.2, 1.0, 0.2, 1.0], 8))
+        self.assertIn(choose_downbeat_phase(scores), (1, 3))
+
+    def test_first_beat_at_time_zero(self) -> None:
+        sr = 22050
+        y, times = _bar_song(sr, phase=2)
+        shifted = times - times[0]  # el primer beat cae en la trama 0
+        self.assertEqual(estimate_downbeat_phase(y[int(0.25 * sr):], sr, shifted), 2)
+
     def test_no_clear_winner_keeps_first_beat(self) -> None:
         # Bombo en todos los beats (four on the floor): no hay forma de saberlo.
         self.assertEqual(choose_downbeat_phase(downbeat_phase_scores(np.ones(32))), 0)
