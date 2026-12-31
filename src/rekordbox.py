@@ -1,6 +1,6 @@
 """Exportación de la biblioteca analizada a Rekordbox XML (`File > Import > rekordbox xml`).
 
-Por cada pista se escribe el BPM exacto, la rejilla anclada en el primer beat,
+Por cada pista se escribe el BPM exacto, la rejilla anclada en el primer 1 del compás,
 la tonalidad y cuatro Hot Cues con los puntos de mezcla del analizador:
 
 * A: inicio de la intro.
