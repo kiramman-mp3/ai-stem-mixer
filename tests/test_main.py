@@ -223,6 +223,26 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(main(["--db", str(db_path), "set-bpm", ".wav", "134"]), 1)
                 self.assertEqual(main(["--db", str(db_path), "set-bpm", "Otra", "400"]), 1)
 
+    def test_train_brain_stops_clearly_without_time_stretch(self) -> None:
+        from src.dsp import TimeStretchUnavailableError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            boom = TimeStretchUnavailableError("sin motor de time-stretch")
+            with ExitStack() as stack:
+                stack.enter_context(patch("src.brain_training.collect_samples", side_effect=boom))
+                stack.enter_context(patch("src.dj_brain.DJBrainService"))
+                err = io.StringIO()
+                stack.enter_context(redirect_stderr(err))
+                with redirect_stdout(io.StringIO()):
+                    rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 1)
+            self.assertIn("sin motor de time-stretch", err.getvalue())
+
     def test_train_brain_command_measures_and_reports(self) -> None:
         from src.brain_training import RealTrainingReport
 

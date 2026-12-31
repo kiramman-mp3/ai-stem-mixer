@@ -36,6 +36,7 @@ import torch.nn.functional as F
 
 from src.config import BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
+from src.dsp import TimeStretchUnavailableError
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
 from src.mixer import (
     BRAIN_PARAM_STRATEGIES,
@@ -232,6 +233,8 @@ def collect_samples(
         step_b = SequencedStep(position=1, track=b, incoming_edge=evaluate_transition(a, b))
         try:
             evaluation = mixer.evaluate_strategies(step_a, step_b, brain=brain)
+        except TimeStretchUnavailableError:
+            raise  # sin motor fallarían todos los pares: mejor avisar ya y claro
         except Exception as exc:
             logger.warning("No se pudo medir %s -> %s: %s", a.file_name, b.file_name, exc)
             continue

@@ -65,6 +65,17 @@ class TestBrainTraining(unittest.TestCase):
             never.assert_not_called()
             np.testing.assert_array_equal(again[0].scores, scores)
 
+    def test_collect_samples_does_not_swallow_missing_time_stretch(self) -> None:
+        from src.dsp import TimeStretchUnavailableError
+
+        a, b = _track(1, bpm=120.0), _track(2, bpm=122.0)
+        mixer = StemMixer(None, transition_bars=4)  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            StemMixer, "evaluate_strategies", side_effect=TimeStretchUnavailableError("x")
+        ):
+            with self.assertRaises(TimeStretchUnavailableError):
+                collect_samples(mixer, [(a, b)], Path(tmp) / "d.npz")
+
     def test_cross_validation_beats_rules_on_learnable_signal(self) -> None:
         import torch
 

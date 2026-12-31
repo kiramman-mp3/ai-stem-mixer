@@ -510,14 +510,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "scan":
         return handle_scan(args, db)
-    if args.command == "build-mix":
-        try:
+    try:
+        if args.command == "build-mix":
             return handle_build_mix(args, db)
-        except TimeStretchUnavailableError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
-    if args.command == "train-brain":
-        return handle_train_brain(args, db)
+        if args.command == "train-brain":
+            return handle_train_brain(args, db)
+    except TimeStretchUnavailableError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if args.command == "export-rekordbox":
         return handle_export_rekordbox(args, db)
     if args.command == "export-serato":
