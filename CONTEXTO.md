@@ -50,7 +50,7 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (99 pruebas)
+tests/                  una suite por módulo (128 pruebas)
 MASTER_PROMPT.md        especificación original del proyecto
 roadmap.md              pendientes y resultados medidos
 ```
@@ -62,7 +62,7 @@ pip install -r requirements-dev.txt
 python -m src.main scan <carpeta> [--device openvino-gpu]
 python -m src.main build-mix salida.wav [--transition-bars 16]
 python -m src.main gui
-python -m pytest          # 99 pruebas, ~1 min
+python -m pytest          # 128 pruebas, ~1 min
 python -m flake8 src tests
 ```
 
