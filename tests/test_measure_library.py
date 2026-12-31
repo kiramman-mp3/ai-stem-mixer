@@ -9,7 +9,9 @@ def _q(score: float, warnings: int = 0) -> dict:
         "warnings": ["x"] * warnings,
         "peak_dbfs": -2.0,
         "limited_ratio": 0.0,
-        "loudness_jump_db": 1.0,
+        "mean_level_diff_db": 1.0,
+        "edge_jump_db": 1.0,
+        "level_dip_db": 0.0,
         "bass_excess_db": 0.5,
         "beat_offset_ms": None,
     }

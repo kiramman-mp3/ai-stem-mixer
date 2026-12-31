@@ -303,7 +303,7 @@ def print_quality_summary(result: MixRenderResult) -> None:
     measured = [d for d in result.transitions if d.quality is not None]
     if not measured:
         return
-    print("[calidad] Pico pre-limitador | salto vol. | graves extra | desfase beats")
+    print("[calidad] Pico pre-limitador | salto borde | bajón | graves extra | desfase beats")
     for dec in measured:
         q = dec.quality
         assert q is not None
@@ -312,7 +312,8 @@ def print_quality_summary(result: MixRenderResult) -> None:
         print(
             f"  {mark}{dec.from_track} -> {dec.to_track} [{dec.strategy.value}, "
             f"{dec.transition_bars} compases]: {q.peak_dbfs:+.1f} dBFS | "
-            f"{q.loudness_jump_db:.1f} dB | {q.bass_excess_db:+.1f} dB | {offset}"
+            f"{q.edge_jump_db:.1f} dB | {q.level_dip_db:.1f} dB | "
+            f"{q.bass_excess_db:+.1f} dB | {offset}"
         )
     warnings = result.quality_warnings
     if warnings:

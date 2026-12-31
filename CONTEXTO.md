@@ -42,7 +42,7 @@ src/mixer.py            StemMixer: render en streaming, preview, evaluate_strate
 src/transitions.py      reglas de estrategia y render de las 5 transiciones
 src/cues.py             puntos de entrada/salida y refine_beatmatch
 src/dsp.py              time-stretch, filtros progresivos, fades, eco, limitador
-src/quality.py          métricas (pico, salto de volumen, graves, desfase)
+src/quality.py          métricas v3 (pico, salto en bordes, bajón, graves, desfase)
 src/dj_brain.py         DeepDJTransitionNet, preentreno sintético, predicción
 src/brain_training.py   entrenamiento con pares reales y validación sin las canciones de cada par
 src/rekordbox.py        export a Rekordbox XML

@@ -35,7 +35,7 @@ Unir canciones con un simple fundido provoca choques de graves, voces encima de 
 3. Separa cada canción en 4 stems (`vocals`, `drums`, `bass`, `other`) con `htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`, y los guarda en `data/stems_cache/`.
 4. Ordena la sesión con un grafo ponderado (vecino más cercano multi-inicio y mejora `2-opt`) que premia la compatibilidad Camelot, la continuidad de BPM y una curva de energía suave.
 5. Renderiza la sesión en streaming (solo 2 canciones en memoria) con una de cinco estrategias por transición, beatmatching medido sobre los bombos, *time-stretch* Rubber Band y limitador maestro con anticipación (techo de −1 dBFS).
-6. Mide cada transición (pico, limitador, salto de volumen, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
+6. Mide cada transición (pico, limitador, saltos en los bordes, bajones dentro del cruce, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
 7. Deja escuchar la sesión en la app, guardarla en `WAV`/`FLAC` o llevarla a Rekordbox (XML) o Serato (copias etiquetadas).
 
 ### ¿Para quién está pensado?
@@ -316,13 +316,15 @@ La interfaz usa nombres sencillos; la CLI y el código, los internos.
 
 ### Calidad de las transiciones (`src/quality.py`)
 
-Cada transición se mide sobre el audio antes del limitador y frente a los cuerpos de A y B que la rodean. Si supera un umbral, se emite un aviso.
+Cada transición se mide sobre el audio antes del limitador y frente a los cuerpos de A y B que la rodean. Si supera un umbral, se emite un aviso. Son las métricas v3 (`QUALITY_METRICS_VERSION`); las puntuaciones de versiones anteriores no son comparables.
 
 | Métrica | Qué mide | Aviso si |
 | :--- | :--- | :--- |
 | `peak_dbfs` | Pico de la transición antes del limitador. | `> 0 dBFS` |
 | `limited_ratio` | Fracción de tramas que pasan del techo del limitador (−1 dBFS) y tendrá que bajar. | `> 1%` |
-| `loudness_jump_db` | Mayor diferencia de RMS con los cuerpos de A y B. | `> 3 dB` |
+| `edge_jump_db` | Salto de nivel en los bordes: último compás de A frente al primero del cruce, y último del cruce frente al primero de B. | `> 3 dB` |
+| `level_dip_db` | Cuánto cae un compás del cruce bajo un crossfade ideal de potencia constante entre A y B solos en la misma ventana; aísla lo que resta el render (fades, filtros, ducking). | `> 3 dB` |
+| `mean_level_diff_db` | Mayor diferencia de RMS entre el cruce entero y los cuerpos de A y B. Depende sobre todo del contenido (un break en la ventana la sube), así que es informativa. | nunca |
 | `bass_excess_db` | Graves (`< 150 Hz`) de la transición frente a los cuerpos; un valor alto indica dos bajos a la vez. | `> 3 dB` |
 | `beat_offset_ms` | Desfase entre los bombos de A y B en el solape (correlación de ataques por debajo de 150 Hz). | `> 20 ms` |
 

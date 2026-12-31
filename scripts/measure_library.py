@@ -28,7 +28,15 @@ from src.quality import QUALITY_METRICS_VERSION
 from src.separator import stems_exist_on_disk
 from src.sequencer import PlaylistSequencer, SequencedStep, evaluate_transition
 
-METRICS = ("peak_dbfs", "limited_ratio", "loudness_jump_db", "bass_excess_db", "beat_offset_ms")
+METRICS = (
+    "peak_dbfs",
+    "limited_ratio",
+    "mean_level_diff_db",
+    "edge_jump_db",
+    "level_dip_db",
+    "bass_excess_db",
+    "beat_offset_ms",
+)
 
 
 def _git_commit() -> str:

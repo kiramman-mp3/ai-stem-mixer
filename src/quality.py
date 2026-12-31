@@ -7,8 +7,16 @@ resultado sin depender solo del oído. Todas se miden sobre el audio real:
   la señal habría recortado sin limitador.
 * `limited_ratio`: fracción de muestras por encima del techo del limitador
   (−1 dBFS), que son las que obligan a bajar la ganancia.
-* `loudness_jump_db`: mayor diferencia de RMS entre la transición y los cuerpos
-  de A (justo antes) y de B (justo después).
+* `mean_level_diff_db`: mayor diferencia de RMS entre la transición entera y los
+  cuerpos de A (justo antes) y de B (justo después). Depende sobre todo del
+  contenido (un break dentro de la ventana la sube), así que es informativa y no
+  genera avisos.
+* `edge_jump_db`: salto de nivel en los bordes del cruce: último compás de A
+  frente al primero de la transición, y último de la transición frente al
+  primero de B. Es lo que se oye como un escalón.
+* `level_dip_db`: cuánto cae algún compás de la transición por debajo de un
+  crossfade ideal de potencia constante entre A y B solos en esa misma ventana.
+  Aísla la caída que añade el render (fades, filtros, ducking) del contenido.
 * `bass_excess_db`: cuánto supera la energía de graves (<150 Hz) de la
   transición a la de los cuerpos que la rodean. Un valor alto indica dos bajos
   sonando a la vez.
@@ -28,14 +36,15 @@ from src.config import MASTER_CEILING_DB
 # Umbrales a partir de los cuales una transición se marca con un aviso.
 MAX_PEAK_DBFS: float = 0.0
 MAX_LIMITED_RATIO: float = 0.01
-MAX_LOUDNESS_JUMP_DB: float = 3.0
+MAX_EDGE_JUMP_DB: float = 3.0
+MAX_LEVEL_DIP_DB: float = 3.0
 MAX_BASS_EXCESS_DB: float = 3.0
 MAX_BEAT_OFFSET_MS: float = 20.0
 
 LIMITER_CEILING_LINEAR: float = float(10.0 ** (MASTER_CEILING_DB / 20.0))
 # Sube cuando cambia cómo se calcula alguna métrica: invalida las puntuaciones
 # guardadas en la caché de entrenamiento (`brain_training.pair_key`).
-QUALITY_METRICS_VERSION: int = 2
+QUALITY_METRICS_VERSION: int = 3
 BASS_CUTOFF_HZ: float = 150.0
 
 
@@ -45,7 +54,9 @@ class TransitionQuality:
 
     peak_dbfs: float
     limited_ratio: float
-    loudness_jump_db: float
+    mean_level_diff_db: float
+    edge_jump_db: float
+    level_dip_db: float
     bass_excess_db: float
     beat_offset_ms: float | None
     warnings: list[str] = field(default_factory=list)
@@ -64,7 +75,8 @@ class TransitionQuality:
         terms = [
             max(0.0, self.peak_dbfs + 3.0) / (MAX_PEAK_DBFS + 3.0),
             self.limited_ratio / MAX_LIMITED_RATIO,
-            self.loudness_jump_db / MAX_LOUDNESS_JUMP_DB,
+            self.edge_jump_db / MAX_EDGE_JUMP_DB,
+            self.level_dip_db / MAX_LEVEL_DIP_DB,
             max(0.0, self.bass_excess_db) / MAX_BASS_EXCESS_DB,
             0.0 if self.beat_offset_ms is None else self.beat_offset_ms / MAX_BEAT_OFFSET_MS,
         ]
@@ -74,7 +86,9 @@ class TransitionQuality:
         return {
             "peak_dbfs": self.peak_dbfs,
             "limited_ratio": self.limited_ratio,
-            "loudness_jump_db": self.loudness_jump_db,
+            "mean_level_diff_db": self.mean_level_diff_db,
+            "edge_jump_db": self.edge_jump_db,
+            "level_dip_db": self.level_dip_db,
             "bass_excess_db": self.bass_excess_db,
             "beat_offset_ms": self.beat_offset_ms,
             "score": self.score,
@@ -172,6 +186,57 @@ def beat_offset_ms(
     return float(abs(best_lag)) * frame_ms
 
 
+def _bar_power(audio: np.ndarray, start: int, bar: int) -> float:
+    seg = np.atleast_2d(audio)[:, start:start + bar]
+    return float(np.mean(seg.astype(np.float64) ** 2)) if seg.size else 0.0
+
+
+def edge_jump_db(
+    transition_audio: np.ndarray, before_a: np.ndarray, after_b: np.ndarray, bar: int
+) -> float:
+    """Mayor salto de nivel entre un compás de cuerpo y el compás contiguo del cruce."""
+    trans = np.atleast_2d(transition_audio)
+    n = trans.shape[1]
+    if n == 0:
+        return 0.0
+    edge = min(bar, n)
+    jumps = []
+    before = np.atleast_2d(before_a)
+    if before.shape[1]:
+        jumps.append(abs(rms_db(before[:, -bar:]) - rms_db(trans[:, :edge])))
+    after = np.atleast_2d(after_b)
+    if after.shape[1]:
+        jumps.append(abs(rms_db(trans[:, n - edge:]) - rms_db(after[:, :bar])))
+    return max(jumps, default=0.0)
+
+
+def level_dip_db(
+    transition_audio: np.ndarray, solo_a: np.ndarray, solo_b: np.ndarray, bar: int
+) -> float:
+    """Mayor caída de un compás del cruce bajo el crossfade ideal de A y B solos.
+
+    El crossfade ideal pesa la potencia de A con cos² y la de B con sin² en el
+    centro de cada compás. Los compases casi en silencio en el ideal no cuentan.
+    """
+    trans = np.atleast_2d(transition_audio)
+    n = min(trans.shape[1], np.atleast_2d(solo_a).shape[1], np.atleast_2d(solo_b).shape[1])
+    if n < bar:
+        return 0.0
+    worst = 0.0
+    for start in range(0, n - bar + 1, bar):
+        t = (start + bar / 2) / n
+        theta = t * np.pi / 2
+        ideal = (
+            np.cos(theta) ** 2 * _bar_power(solo_a, start, bar)
+            + np.sin(theta) ** 2 * _bar_power(solo_b, start, bar)
+        )
+        if ideal < 1e-8:
+            continue
+        actual = max(_bar_power(trans, start, bar), 1e-12)
+        worst = max(worst, 10.0 * np.log10(ideal / actual))
+    return float(worst)
+
+
 def measure_transition(
     transition_audio: np.ndarray,
     before_a: np.ndarray,
@@ -180,8 +245,18 @@ def measure_transition(
     drums_a: np.ndarray | None = None,
     drums_b: np.ndarray | None = None,
     bpm: float = 120.0,
+    solo_a: np.ndarray | None = None,
+    solo_b: np.ndarray | None = None,
+    bar_samples: int | None = None,
 ) -> TransitionQuality:
-    """Mide una transición (antes del limitador) frente a sus cuerpos vecinos."""
+    """Mide una transición (antes del limitador) frente a sus cuerpos vecinos.
+
+    `solo_a` y `solo_b` son A y B sin procesar dentro de la ventana; sin ellos
+    `level_dip_db` vale 0. `bar_samples` es la duración de un compás (por defecto,
+    cuatro beats a `bpm`).
+    """
+    bar = int(bar_samples or round(sample_rate * 60.0 / max(bpm, 1.0) * 4))
+    bar = max(1, bar)
     peak = peak_dbfs(transition_audio)
     limited = (
         # Igual que el limitador: una muestra cuenta si cualquiera de los canales pasa.
@@ -193,7 +268,11 @@ def measure_transition(
 
     trans_db = rms_db(transition_audio)
     neighbours = [rms_db(x) for x in (before_a, after_b) if x.size]
-    jump = max((abs(trans_db - n) for n in neighbours), default=0.0)
+    mean_diff = max((abs(trans_db - n) for n in neighbours), default=0.0)
+    edge = edge_jump_db(transition_audio, before_a, after_b, bar)
+    dip = 0.0
+    if solo_a is not None and solo_b is not None:
+        dip = level_dip_db(transition_audio, solo_a, solo_b, bar)
 
     trans_low = rms_db(low_band(transition_audio, sample_rate))
     low_neighbours = [rms_db(low_band(x, sample_rate)) for x in (before_a, after_b) if x.size]
@@ -208,8 +287,10 @@ def measure_transition(
         warnings.append(f"pico de {peak:+.1f} dBFS antes del limitador")
     if limited > MAX_LIMITED_RATIO:
         warnings.append(f"el {limited * 100:.1f}% de las muestras pasa del techo del limitador")
-    if jump > MAX_LOUDNESS_JUMP_DB:
-        warnings.append(f"salto de volumen de {jump:.1f} dB")
+    if edge > MAX_EDGE_JUMP_DB:
+        warnings.append(f"salto de volumen de {edge:.1f} dB en el borde del cruce")
+    if dip > MAX_LEVEL_DIP_DB:
+        warnings.append(f"bajón de {dip:.1f} dB dentro del cruce")
     if bass_excess > MAX_BASS_EXCESS_DB:
         warnings.append(f"graves {bass_excess:+.1f} dB sobre los cuerpos (choque de bajos)")
     if offset is not None and offset > MAX_BEAT_OFFSET_MS:
@@ -218,7 +299,9 @@ def measure_transition(
     return TransitionQuality(
         peak_dbfs=round(peak, 2),
         limited_ratio=round(limited, 4),
-        loudness_jump_db=round(float(jump), 2),
+        mean_level_diff_db=round(float(mean_diff), 2),
+        edge_jump_db=round(float(edge), 2),
+        level_dip_db=round(float(dip), 2),
         bass_excess_db=round(float(bass_excess), 2),
         beat_offset_ms=None if offset is None else round(offset, 1),
         warnings=warnings,

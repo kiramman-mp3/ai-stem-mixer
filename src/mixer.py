@@ -597,6 +597,9 @@ class StemMixer:
             drums_a=windows.win_a["drums"][:, :overlap] if has_drums else None,
             drums_b=windows.win_b["drums"][:, :overlap] if has_drums else None,
             bpm=bpm_a,
+            solo_a=None if is_cut else sum(windows.win_a.values()),
+            solo_b=None if is_cut else sum(windows.win_b.values()),
+            bar_samples=analysis.bar_samples,
         )
         return transition_audio, next_offset, quality
 
