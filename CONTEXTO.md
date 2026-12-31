@@ -19,7 +19,7 @@ AI Stem-Mixer es un DJ automático local: analiza una carpeta de música (MP3/FL
 ```
 scan:      archivo -> analyzer (BPM, rejilla, Camelot, intro/outro, frases) -> db.tracks
            -> separator (Demucs, normalización conjunta) -> stems_cache + db.stems_cache
-build-mix: db -> sequencer (grafo de costes, vecino más cercano + 2-opt) -> plan
+build-mix: db -> sequencer (matriz de costes, vecino más cercano + 2-opt vectorizado) -> plan
            -> mixer.StemMixer (2 pistas en RAM a la vez):
               cues (Hot Cue in/out, fase por bombos) -> transitions (regla o red) -> dsp
               -> quality (métricas por transición) -> limitador -> WAV/FLAC
@@ -77,6 +77,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
 - Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
 - `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
+- Secuenciador: 2-opt con la matriz completa de mejoras en numpy (sumas prefijas en ambos sentidos, porque el coste no es simétrico). ~0,3 s con 100 pistas y ~20 s con 300; la GUI lo calcula en su hilo principal, válido mientras la biblioteca no pase de unas 200 pistas.
 - La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere.
 - OpenVINO: la NPU se probó y se descartó (lenta e imprecisa).
 - Textos de código, comentarios y CLI en español.
@@ -86,7 +87,6 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
-  - El secuenciador es O(n⁴): ~16 s con 100 pistas, y la GUI lo ejecuta en el hilo principal.
   - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.
   - El entrenamiento de la red no bloquea la GUI (`_busy`) y comparte el modelo con los renders.
   - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
