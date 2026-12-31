@@ -16,7 +16,13 @@ import soundfile as sf
 
 from src.db import DatabaseManager, TrackMetadata
 from src.main import main
-from src.serato import encode_beatgrid, encode_markers2, export_serato_copies, flac_field
+from src.serato import (
+    _safe_name,
+    encode_beatgrid,
+    encode_markers2,
+    export_serato_copies,
+    flac_field,
+)
 
 # Carga decodificada de ejemplo de la documentación de serato-tags (sin cues)
 DOC_EMPTY_PAYLOAD = bytes.fromhex(
@@ -92,6 +98,13 @@ class TestSerato(unittest.TestCase):
         self.assertTrue(all(len(line) <= 72 for line in field.split("\n")))
         raw = _b64decode(field.encode())
         self.assertEqual(raw, b"application/octet-stream\x00\x00Serato BeatGrid\x00" + grid)
+
+    def test_numbering_width_follows_set_size(self) -> None:
+        self.assertEqual(_safe_name(3, "a.mp3", 12), "03 - a.mp3")
+        self.assertEqual(_safe_name(3, "a.mp3", 150), "003 - a.mp3")
+        names = [_safe_name(i, "x.mp3", 120) for i in range(1, 121)]
+        self.assertEqual(sorted(names), names)  # orden alfabético = orden del set
+        self.assertEqual(_safe_name(7, 'a:b?.mp3', 5), "07 - a_b_.mp3")
 
     def test_export_tags_copies_and_leaves_original_untouched(self) -> None:
         from mutagen.flac import FLAC
