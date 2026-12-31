@@ -171,6 +171,13 @@ def build_parser() -> argparse.ArgumentParser:
     set_bpm_cmd.add_argument("bpm", type=float, help="Tempo real aproximado de la pista.")
 
     subparsers.add_parser(
+        "upgrade-analysis",
+        help=(
+            "Actualiza las pistas analizadas con una versión anterior (inicio de compás, "
+            "frases); conserva BPM, rejilla de beats y stems."
+        ),
+    )
+    subparsers.add_parser(
         "status",
         help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
     )
@@ -193,8 +200,8 @@ def handle_scan(args: argparse.Namespace, db: DatabaseManager) -> int:
     )
     print(
         f"[scan] Análisis completado: total={scan_summary.total_files}, "
-        f"nuevas={scan_summary.analyzed}, cacheadas={scan_summary.skipped_cached}, "
-        f"errores={scan_summary.failed}"
+        f"nuevas={scan_summary.analyzed}, actualizadas={scan_summary.upgraded}, "
+        f"cacheadas={scan_summary.skipped_cached}, errores={scan_summary.failed}"
     )
 
     if not args.skip_stems:
@@ -475,6 +482,15 @@ def handle_set_bpm(args: argparse.Namespace, db: DatabaseManager) -> int:
     return 0
 
 
+def handle_upgrade_analysis(db: DatabaseManager) -> int:
+    """Ejecuta `upgrade-analysis` sobre toda la biblioteca indexada."""
+    done, failed = AudioAnalyzer(db).upgrade_outdated(
+        on_progress=lambda p, state: print(f"  - {p.name}: {state}")
+    )
+    print(f"[upgrade-analysis] {done} pistas actualizadas, {failed} con error.")
+    return 1 if failed else 0
+
+
 def handle_status(db: DatabaseManager) -> int:
     """Ejecuta el comando `status`."""
     tracks = db.list_tracks()
@@ -528,6 +544,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_set_bpm(args, db)
     if args.command == "refine-bpm":
         return handle_refine_bpm(db)
+    if args.command == "upgrade-analysis":
+        return handle_upgrade_analysis(db)
     if args.command == "status":
         return handle_status(db)
     if args.command == "gui":

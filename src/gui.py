@@ -507,7 +507,8 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
                 self._events.put(
                     (
                         "scan_done",
-                        f"{scan_res.analyzed} canciones nuevas analizadas y "
+                        f"{scan_res.analyzed} canciones nuevas analizadas, "
+                        f"{scan_res.upgraded} actualizadas y "
                         f"{sep_res.separated} preparadas",
                     )
                 )
