@@ -34,7 +34,7 @@ Unir canciones con un simple fundido provoca choques de graves, voces encima de 
 2. Mide el BPM exacto (sobre la rejilla de beats, normalizado a `70-165 BPM`), compases, frases, energía, tonalidad Camelot y presencia de voz, y lo guarda en `data/library.db`.
 3. Separa cada canción en 4 stems (`vocals`, `drums`, `bass`, `other`) con `htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`, y los guarda en `data/stems_cache/`.
 4. Ordena la sesión con un grafo ponderado (vecino más cercano multi-inicio y mejora `2-opt`) que premia la compatibilidad Camelot, la continuidad de BPM y una curva de energía suave.
-5. Renderiza la sesión en streaming (solo 2 canciones en memoria) con una de cinco estrategias por transición, beatmatching medido sobre los bombos, *time-stretch* Rubber Band y limitador maestro.
+5. Renderiza la sesión en streaming (solo 2 canciones en memoria) con una de cinco estrategias por transición, beatmatching medido sobre los bombos, *time-stretch* Rubber Band y limitador maestro con anticipación (techo de −1 dBFS).
 6. Mide cada transición (pico, limitador, salto de volumen, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
 7. Deja escuchar la sesión en la app, guardarla en `WAV`/`FLAC` o llevarla a Rekordbox (XML) o Serato (copias etiquetadas).
 
@@ -77,7 +77,7 @@ Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`
 * **Interfaz nítida en pantallas con escalado**: el proceso se declara *DPI-aware* en Windows y todas las medidas se escalan con los DPI reales, así que no se ve borrosa al 125 % o 150 %.
 * **Reproductor con doble deck**: portadas embebidas (`FLAC`/`MP3`), waveform interactivo con las transiciones resaltadas, `Play/Pause`, saltos de ±15 s, salto a la siguiente transición, volumen, reordenamiento manual y previsualización de un cruce.
 * **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`.
-* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet` del monitor) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio. Con 107 pares de la biblioteca de prueba gana (0,504 frente a 0,480).
+* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet` del monitor) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares cuyas canciones no oyó. Con 107 pares de la biblioteca de prueba todavía no gana (0,450 frente a 0,456), así que deciden las reglas.
 * **Exportación a Rekordbox**: BPM, rejilla, tonalidad, cuatro Hot Cues (intro, mix in, mix out, outro) y la playlist ordenada en un XML importable.
 * **Exportación a Serato sin tocar la biblioteca**: copia las canciones `FLAC`/`MP3` a una carpeta nueva, numeradas en el orden del set, y escribe solo en las copias los Hot Cues y la rejilla en el formato de etiquetas de Serato.
 * **Limpieza de archivos regenerables**: las previsualizaciones de la GUI van a una carpeta temporal que se vacía al cerrar, y `clean` borra las antiguas y los stems huérfanos.
@@ -133,6 +133,9 @@ ai-stem-mixer/
 ├── .flake8                  # Estilo (max-line-length = 100)
 ├── .gitignore               # Excluye data/, audios, cachés y entornos virtuales
 ├── LICENSE                  # Licencia MIT
+├── MASTER_PROMPT.md         # Especificación original del proyecto
+├── CONTEXTO.md              # Resumen del proyecto para orientarse rápido
+├── VERSION                  # Versión actual (cuatro números)
 ├── README.md                # Este documento
 ├── roadmap.md               # Pendientes detallados, resultados medidos y su motivo
 ├── requirements.txt         # Dependencias de ejecución
@@ -157,7 +160,7 @@ ai-stem-mixer/
 │   ├── serato.py            # Copias con cues y rejilla en etiquetas de Serato
 │   ├── housekeeping.py      # Previsualizaciones temporales y limpieza
 │   ├── main.py              # CLI (scan, build-mix, set-bpm, train-brain, export-*...)
-│   ├── player.py            # Reproductor en streaming (Play/Pause/Seek/Volumen)
+│   ├── player.py            # Reproductor con hilo lector y búfer (Play/Pause/Seek)
 │   ├── artwork.py           # Portadas FLAC/MP3 y vinilo de reserva
 │   ├── settings.py          # Ajustes guardados entre sesiones (data/settings.json)
 │   ├── gui.py               # Ventana: estado, eventos, render y reproducción
@@ -180,7 +183,7 @@ ai-stem-mixer/
     ├── test_main.py         # Subcomandos de la CLI
     ├── test_mixer.py        # DSP, 5 estrategias y render de extremo a extremo
     ├── test_openvino_demucs.py # El modelo partido y OpenVINO igualan a PyTorch
-    ├── test_player.py       # Streaming, seek, volumen y waveform
+    ├── test_player.py       # Búfer del lector, seek, mono, fin de archivo y waveform
     ├── test_quality.py      # Métricas de calidad y fase por bombos
     ├── test_rekordbox.py    # Exportación a Rekordbox XML
     ├── test_separator.py    # Separación, caché y normalización conjunta
@@ -195,7 +198,7 @@ ai-stem-mixer/
 
 * **Python**: `3.10+` (probado con `Python 3.13.17` en Windows 11).
 * **Hardware**: CPU multinúcleo y unos 200 MB de disco por canción para los stems (unos 20 GB por cada 100 canciones; medido con 25 canciones: 4,9 GB). Para separar más rápido: GPU NVIDIA con `CUDA`, Apple Silicon con `MPS` o GPU Intel (Arc o integrada de Core Ultra) con `openvino-gpu`.
-* **Opcional**: `ffmpeg` en el `PATH` para algunos `MP3`; `rubberband` CLI no hace falta porque `pedalboard` lo integra.
+* **Opcional**: `ffmpeg` en el `PATH` para algunos `MP3`; `rubberband` CLI no hace falta porque `pedalboard` lo integra. Si ningún motor de *time-stretch* funciona, el render se detiene con un mensaje claro en lugar de cambiar el tono.
 * **Solo para producción**: nada más. La app no tiene servidor ni base de datos externa; todo queda en `data/`.
 
 ---
@@ -307,21 +310,27 @@ Cada transición se mide sobre el audio antes del limitador y frente a los cuerp
 | Métrica | Qué mide | Aviso si |
 | :--- | :--- | :--- |
 | `peak_dbfs` | Pico de la transición antes del limitador. | `> 0 dBFS` |
-| `limited_ratio` | Fracción de muestras que el limitador tuvo que comprimir. | `> 1%` |
+| `limited_ratio` | Fracción de tramas que pasan del techo del limitador (−1 dBFS) y tendrá que bajar. | `> 1%` |
 | `loudness_jump_db` | Mayor diferencia de RMS con los cuerpos de A y B. | `> 3 dB` |
 | `bass_excess_db` | Graves (`< 150 Hz`) de la transición frente a los cuerpos; un valor alto indica dos bajos a la vez. | `> 3 dB` |
 | `beat_offset_ms` | Desfase entre los bombos de A y B en el solape (correlación de ataques por debajo de 150 Hz). | `> 20 ms` |
 
 ### DeepDJTransitionNet (`src/dj_brain.py`)
 
-La red se entrena con transiciones reales: `train-brain` renderiza `bass_swap`, `stem_swap`, `acapella_out` y `filter_sweep` en pares de la biblioteca, puntúa cada render con las métricas de calidad y ajusta la cabeza de estrategia. Con validación cruzada se compara la estrategia que elige la red con la que eligen las reglas en pares que no vio; solo si la red gana se marca como validada en `data/dj_brain.json`, y solo entonces `--brain-decides` (o la casilla `Dejar que la IA elija el tipo de transición` de Ajustes) le deja elegir. Mientras tanto es asesora: su sugerencia aparece en el monitor y en el registro, pero no cambia el audio.
+La red se entrena con transiciones reales: `train-brain` renderiza `bass_swap`, `stem_swap`, `acapella_out` y `filter_sweep` en pares de la biblioteca, puntúa cada render con las métricas de calidad y ajusta la cabeza de estrategia. Para validarla, cada par A → B se juzga con una red entrenada sin ningún par que contenga A o B, y se compara su elección con la de las reglas. Solo si la red gana en al menos 10 pares así se marca como validada en `data/dj_brain.json`, y solo entonces `--brain-decides` (o la casilla `Dejar que la IA elija el tipo de transición` de Ajustes) le deja elegir. Mientras tanto es asesora: su sugerencia aparece en el monitor y en el registro, pero no cambia el audio.
+
+La red también predice el punto del bass swap, la profundidad del ducking y la intensidad del filtro. Esos parámetros vienen del preentrenamiento con reglas, así que `train-brain` renderiza cada par también con ellos. Solo se usan si suenan mejor que los valores por defecto en la estrategia que elige la red (`params_validated`), si la red decide y si no se forzó la estrategia. El informe guarda la huella SHA-256 de los pesos: si cambian, la red deja de contar como validada.
 
 | Entrenamiento | Red | Reglas | Mejor elección posible | Resultado |
 | :--- | :---: | :---: | :---: | :--- |
 | 40 pares | 0,439 | 0,438 | 0,497 | Empate: no validada |
 | 107 pares, con fase por bombos | 0,504 | 0,480 | 0,556 | Gana: validada |
+| 107 pares, métricas v2, pares al azar | 0,476 | 0,456 | 0,513 | Gana: validada |
+| 107 pares, métricas v2, sin las canciones de cada par | 0,450 | 0,456 | 0,513 | Pierde: no validada |
 
-Puntuación media de `TransitionQuality.score` con validación cruzada de 5 particiones (más alto es mejor).
+Puntuación media de `TransitionQuality.score` en pares no vistos (más alto es mejor). Las tres primeras filas repartían los pares al azar en 5 particiones, así que la red ya había oído las canciones del par por otros pares. Con la misma medición, al dejar fuera esas canciones la red pierde frente a las reglas: la ventaja anterior era memoria de las canciones, no criterio. Las métricas v2 son las del limitador con techo de −1 dBFS.
+
+En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de media en 107 pares) y casi no cambian `stem_swap` ni `acapella_out`. En las estrategias que elegiría la red ganan por solo 0,005 (88 pares), por debajo del margen de 0,01, así que tampoco se usan.
 
 ### Persistencia en SQLite (`src/db.py`)
 
@@ -345,7 +354,7 @@ Puntuación media de `TransitionQuality.score` con validación cruzada de 5 part
 - [x] Métricas objetivas por transición e informe JSON.
 - [x] Beatmatching medido sobre el audio y fase alineada por bombos (de 176 a 24 ms en el peor par medido).
 - [x] `drum_roll_cut` con loop de batería de 4 compases y redoble.
-- [x] `DeepDJTransitionNet` entrenada con transiciones reales y validada (0,504 frente a 0,480 de las reglas).
+- [x] `DeepDJTransitionNet` entrenada con transiciones reales; con la validación sin las canciones de cada par aún no gana a las reglas (0,450 frente a 0,456).
 - [x] Separación acelerada en GPU Intel con OpenVINO.
 - [x] Exportación a Rekordbox XML y a Serato en copias etiquetadas.
 - [x] Interfaz guiada en cuatro pasos, pestaña de Ajustes, tutorial del primer inicio y renderizado nítido con escalado de pantalla.

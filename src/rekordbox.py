@@ -11,8 +11,8 @@ la tonalidad y cuatro Hot Cues con los puntos de mezcla del analizador:
 Además se crea una playlist con el orden de `PlaylistSequencer`.
 
 Serato no importa XML: guarda cues y rejillas en etiquetas binarias dentro de
-cada archivo de audio, así que exportar a Serato exigiría reescribir los
-archivos de la biblioteca. Por eso no se implementa.
+cada archivo de audio. Esa exportación está en `serato.py`, que etiqueta copias
+de las pistas y nunca toca los originales.
 """
 
 from __future__ import annotations
