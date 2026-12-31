@@ -483,6 +483,30 @@ class TestMixer(unittest.TestCase):
         self.assertAlmostEqual(new_rate, 120.0 / 120.5, delta=0.0006)
         self.assertLess(offset_after(new_entry, new_rate), 8.0)
 
+    def test_time_stretch_fails_clearly_instead_of_resampling(self) -> None:
+        import builtins
+        from unittest.mock import patch
+
+        from src.dsp import TimeStretchUnavailableError, time_stretch_stem
+
+        real_import = builtins.__import__
+
+        def no_pedalboard(name: str, *args: object, **kwargs: object) -> object:
+            if name == "pedalboard":
+                raise ImportError("sin pedalboard")
+            return real_import(name, *args, **kwargs)
+
+        audio = np.zeros((2, 4410), dtype=np.float32)
+        with patch("builtins.__import__", no_pedalboard), patch(
+            "src.dsp.shutil.which", return_value=None
+        ):
+            with self.assertRaises(TimeStretchUnavailableError) as ctx:
+                time_stretch_stem(audio, 44100, 1.03)
+            # Sin cambio de tempo no hace falta ningún motor.
+            self.assertEqual(time_stretch_stem(audio, 44100, 1.0).shape[1], 4410)
+        self.assertIn("pedalboard", str(ctx.exception))
+        self.assertIn("rubberband", str(ctx.exception))
+
     def test_time_stretch_keeps_beat_timing(self) -> None:
         from src.dsp import time_stretch_stem
         from src.quality import onset_envelope, onset_hop
