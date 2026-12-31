@@ -16,6 +16,7 @@ from src.config import (
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
     DEFAULT_TRANSITION_BARS,
+    DRUM_ROLL_CUT_BARS,
     MAX_BPM,
     MIN_BPM,
 )
@@ -96,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TRANSITION_BARS,
         help=(
             "Compases de las transiciones largas (por defecto "
-            f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura 2."
+            f"{DEFAULT_TRANSITION_BARS}). drum_roll_cut siempre dura {DRUM_ROLL_CUT_BARS}."
         ),
     )
     mix_cmd.add_argument(

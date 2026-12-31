@@ -272,8 +272,10 @@ def fit_stem_gains(
 ) -> dict[str, float]:
     """Recupera el balance real de la mezcla: ajusta ganancias para que Σ stems ≈ original.
 
-    Los stems se guardaron normalizados por separado, así que su suma directa no suena
-    como la canción original. Se resuelve por mínimos cuadrados.
+    Los stems se guardan normalizados con una ganancia común, pero la separación no es
+    perfecta (fugas entre stems, energía que Demucs reparte de más o de menos), así
+    que su suma directa no suena igual que la canción original. Se corrige con una
+    ganancia por stem ajustada por mínimos cuadrados.
     """
     names = ("vocals", "drums", "bass", "other")
     n = min(original.shape[1], *(stems[k].shape[1] for k in names))
