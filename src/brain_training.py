@@ -8,10 +8,11 @@ puntúa en cada par.
 Con unas decenas de pares, reentrenar los ~10M parámetros solo memorizaría. Por
 eso el cuerpo de la red (preentrenado con las reglas sobre datos sintéticos) se
 congela y solo se ajusta la capa final de estrategia sobre sus 256 rasgos. Antes
-de guardar, una validación cruzada por pares compara la estrategia que elegiría
-la red con la de las reglas en pares que no vio al entrenar. Solo si la red gana
-por un margen claro se marca como validada y `StemMixer(brain_decides=True)` le
-deja decidir.
+de guardar, una validación cruzada por canciones compara la estrategia que
+elegiría la red con la de las reglas en pares cuyas canciones no oyó al entrenar
+(repartir pares al azar dejaría A -> C en el entrenamiento y A -> B en la
+prueba). Solo si la red gana por un margen claro se marca como validada y
+`StemMixer(brain_decides=True)` le deja decidir.
 
 Los parámetros que predice la red (punto de swap, ducking y filtro) no se ajustan
 con estos pares: vienen del preentrenamiento. Por eso cada par se renderiza
@@ -48,6 +49,7 @@ from src.sequencer import SequencedStep, evaluate_transition
 logger = logging.getLogger(__name__)
 
 MIN_VALIDATION_PAIRS: int = 10
+MIN_TRAINING_PAIRS: int = 2
 DEFAULT_MARGIN: float = 0.01
 PARAM_STRATEGIES = BRAIN_PARAM_STRATEGIES
 
@@ -74,10 +76,10 @@ class RealTrainingReport:
     """Resultado de validar y ajustar la red con transiciones reales."""
 
     pairs: int
-    folds: int
-    net_score: float
-    rules_score: float
-    oracle_score: float
+    evaluated_pairs: int  # pares con entrenamiento sin sus canciones
+    net_score: float | None  # None si no hubo ningún par evaluable
+    rules_score: float | None
+    oracle_score: float | None
     validated: bool
     weights_path: str
     quality_metrics_version: int = QUALITY_METRICS_VERSION
@@ -88,12 +90,20 @@ class RealTrainingReport:
 
     @property
     def summary(self) -> str:
-        verdict = "VALIDADA: puede decidir" if self.validated else "no supera a las reglas"
-        text = (
-            f"{self.pairs} pares, validación cruzada {self.folds} particiones | "
-            f"red {self.net_score:.3f} vs reglas {self.rules_score:.3f} "
-            f"(máximo posible {self.oracle_score:.3f}) | {verdict}"
-        )
+        head = f"{self.pairs} pares ({self.evaluated_pairs} evaluados sin oír sus canciones)"
+        if self.net_score is None or self.rules_score is None or self.oracle_score is None:
+            text = f"{head} | sin pares evaluables: no se puede validar"
+        else:
+            if self.validated:
+                verdict = "VALIDADA: puede decidir"
+            elif self.evaluated_pairs < MIN_VALIDATION_PAIRS:
+                verdict = f"no validada (hacen falta {MIN_VALIDATION_PAIRS} pares evaluados)"
+            else:
+                verdict = "no supera a las reglas"
+            text = (
+                f"{head} | red {self.net_score:.3f} vs reglas {self.rules_score:.3f} "
+                f"(máximo posible {self.oracle_score:.3f}) | {verdict}"
+            )
         if (
             self.params_pairs
             and self.params_score is not None
@@ -291,6 +301,8 @@ def compare_params(
     with_net: list[float] = []
     default: list[float] = []
     for sample, idx in zip(samples, picked):
+        if idx < 0:  # par sin evaluación independiente
+            continue
         net_score, base_score = sample.param_scores[idx], sample.scores[idx]
         if np.isnan(net_score) or np.isnan(base_score):
             continue
@@ -354,61 +366,97 @@ def _choose(head: nn.Linear, feats: torch.Tensor, scores: np.ndarray) -> np.ndar
     return logits.argmax(dim=-1).cpu().numpy()
 
 
+def _songs(sample: RealSample) -> tuple[str, str]:
+    """Hashes de las canciones A y B del par (están al principio de la clave)."""
+    parts = sample.key.split(":")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Clave de par sin canciones: {sample.key!r}")
+    return parts[0], parts[1]
+
+
+def held_out_picks(
+    feats: torch.Tensor,
+    samples: list[RealSample],
+    seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estrategia que elige la red en cada par sin haber oído sus canciones.
+
+    Para cada par A -> B se entrena con todos los pares que no tienen ni A ni B
+    (dejar fuera solo el par dejaría B -> A o A -> C en el entrenamiento: la red
+    ya conocería las canciones). Con unas decenas de pares, hacerlo par a par
+    conserva mucho más entrenamiento que repartir canciones en particiones.
+
+    Devuelve `(picked, evaluated)`: `evaluated` es falso en los pares sin ningún
+    par de entrenamiento independiente; ahí `picked` vale -1.
+    """
+    scores = np.stack([s.scores for s in samples])
+    songs = [set(_songs(s)) for s in samples]
+    picked = np.full(len(samples), -1, dtype=np.int64)
+    heads: dict[tuple[int, ...], nn.Linear] = {}
+    for i, held in enumerate(songs):
+        train = tuple(j for j, other in enumerate(songs) if not held & other)
+        if not train:
+            continue
+        if train not in heads:  # A -> B y B -> A comparten entrenamiento
+            idx = np.array(train, dtype=np.int64)
+            heads[train] = fit_head(feats[idx], scores[idx], seed=seed)
+        picked[i] = _choose(heads[train], feats[i:i + 1], scores[i:i + 1])[0]
+    return picked, picked >= 0
+
+
 def cross_validate(
     feats: torch.Tensor,
     samples: list[RealSample],
-    folds: int,
     seed: int = 0,
-) -> tuple[float, float, float]:
-    """Puntuación media de red, reglas y mejor estrategia posible en pares no vistos."""
-    return out_of_fold_picks(feats, samples, folds, seed)[1:]
+) -> tuple[int, float, float, float]:
+    """(pares evaluados, media de red, reglas y mejor estrategia posible) en pares
+    cuyas canciones la red no oyó al entrenar. Las medias usan solo los evaluados."""
+    return _held_out_scores(samples, *held_out_picks(feats, samples, seed))
 
 
-def out_of_fold_picks(
-    feats: torch.Tensor,
+def _held_out_scores(
     samples: list[RealSample],
-    folds: int,
-    seed: int = 0,
-) -> tuple[np.ndarray, float, float, float]:
-    """Estrategia que elige la red en cada par sin haberlo visto, y las tres medias
-    de `cross_validate`."""
-    scores = np.stack([s.scores for s in samples])
-    rule_idx = np.array([s.rule_idx for s in samples])
-    n = len(samples)
-    order = np.random.default_rng(seed).permutation(n)
-    picked = np.zeros(n, dtype=np.int64)
-    for k in range(folds):
-        test = order[k::folds]
-        train = np.setdiff1d(order, test)
-        head = fit_head(feats[train], scores[train], seed=seed + k)
-        picked[test] = _choose(head, feats[test], scores[test])
+    picked: np.ndarray,
+    evaluated: np.ndarray,
+) -> tuple[int, float, float, float]:
+    n = int(evaluated.sum())
+    if n == 0:
+        return 0, float("nan"), float("nan"), float("nan")
+    scores = np.stack([s.scores for s in samples])[evaluated]
+    rule_idx = np.array([s.rule_idx for s in samples])[evaluated]
     rows = np.arange(n)
     return (
-        picked,
-        float(np.mean(scores[rows, picked])),
+        n,
+        float(np.mean(scores[rows, picked[evaluated]])),
         float(np.mean(scores[rows, rule_idx])),
         float(np.mean(np.nanmax(scores, axis=1))),
     )
 
 
+def _rounded(value: float) -> float | None:
+    return None if np.isnan(value) else round(value, 4)
+
+
 def train_on_real(
     service: DJBrainService,
     samples: list[RealSample],
-    folds: int = 5,
     margin: float = DEFAULT_MARGIN,
     on_progress: Callable[[str], None] | None = None,
 ) -> RealTrainingReport:
     """Valida con pares no vistos, ajusta la capa final con todos y guarda la red."""
-    if len(samples) < folds:
-        raise ValueError(f"Hacen falta al menos {folds} pares medidos; hay {len(samples)}.")
+    if len(samples) < MIN_TRAINING_PAIRS:
+        raise ValueError(
+            f"Hacen falta al menos {MIN_TRAINING_PAIRS} pares medidos; hay {len(samples)}."
+        )
     if not service.is_trained:
         if on_progress:
             on_progress("Preentrenando el cuerpo de la red con las reglas...")
         service.train_curriculum()
 
     feats = _features(service, samples)
-    picked, net, rules, oracle = out_of_fold_picks(feats, samples, folds)
-    validated = len(samples) >= MIN_VALIDATION_PAIRS and net > rules + margin
+    picked, evaluated = held_out_picks(feats, samples)
+    n_eval, net, rules, oracle = _held_out_scores(samples, picked, evaluated)
+    validated = bool(n_eval >= MIN_VALIDATION_PAIRS and net > rules + margin)
 
     # La capa de estrategia no influye en los parámetros: se comparan antes de
     # cambiarla, con las elecciones de la red en pares no vistos.
@@ -429,10 +477,10 @@ def train_on_real(
 
     report = RealTrainingReport(
         pairs=len(samples),
-        folds=folds,
-        net_score=round(net, 4),
-        rules_score=round(rules, 4),
-        oracle_score=round(oracle, 4),
+        evaluated_pairs=n_eval,
+        net_score=_rounded(net),
+        rules_score=_rounded(rules),
+        oracle_score=_rounded(oracle),
         validated=validated,
         weights_path=str(service.weights_path),
         params_pairs=p_pairs,

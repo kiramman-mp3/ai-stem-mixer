@@ -44,7 +44,7 @@ src/cues.py             puntos de entrada/salida y refine_beatmatch
 src/dsp.py              time-stretch, filtros progresivos, fades, eco, limitador
 src/quality.py          métricas (pico, salto de volumen, graves, desfase)
 src/dj_brain.py         DeepDJTransitionNet, preentreno sintético, predicción
-src/brain_training.py   entrenamiento con pares reales y validación cruzada
+src/brain_training.py   entrenamiento con pares reales y validación sin las canciones de cada par
 src/rekordbox.py        export a Rekordbox XML
 src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
@@ -82,7 +82,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
 - Secuenciador: 2-opt con la matriz completa de mejoras en numpy (sumas prefijas en ambos sentidos, porque el coste no es simétrico). ~0,3 s con 100 pistas y ~20 s con 300; la GUI lo calcula en su hilo principal, válido mientras la biblioteca no pase de unas 200 pistas.
 - `clean` solo borra carpetas con nombre SHA-256 que contengan únicamente WAV de stems (`housekeeping.is_stem_folder`), para no tocar nada ajeno si `--cache-dir` apunta mal.
-- La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere.
+- La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere. La validación deja fuera las canciones de cada par: para cada A -> B se entrena con los pares que no tienen ni A ni B (con pares al azar, A -> C en el entrenamiento delataba A -> B). Hacen falta al menos 10 pares evaluados así. No hay `--folds`.
 - OpenVINO: la NPU se probó y se descartó (lenta e imprecisa).
 - Textos de código, comentarios y CLI en español.
 

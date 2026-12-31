@@ -232,7 +232,7 @@ class TestCLI(unittest.TestCase):
             db = DatabaseManager(db_path)
             _seed_track_with_stems(db, root, "a.wav")
             _seed_track_with_stems(db, root, "b.wav")
-            report = RealTrainingReport(12, 5, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
+            report = RealTrainingReport(12, 12, 0.8, 0.7, 0.9, True, str(root / "b.pt"))
             with ExitStack() as stack:
                 col = stack.enter_context(
                     patch("src.brain_training.collect_samples", return_value=[object()] * 12)
