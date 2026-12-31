@@ -11,6 +11,7 @@ from src.config import (
     BEATS_PER_BAR,
     DEFAULT_TRANSITION_BARS,
     DRUM_ROLL_CUT_BARS,
+    MASTER_CEILING_DB,
 )
 from src.db import TrackMetadata
 from src.dsp import (
@@ -28,6 +29,8 @@ from src.sequencer import TransitionEdge
 STEM_NAMES = ("vocals", "drums", "bass", "other")
 # Subida máxima con la que `ride_crossfade_level` compensa el bajón del render.
 MAX_LEVEL_RIDE_DB: float = 3.0
+# Por debajo de este nivel (dBFS de RMS) no se compensa: es silencio o cola.
+RIDE_SILENCE_DB: float = -60.0
 
 
 class TransitionStrategy(str, Enum):
@@ -248,31 +251,42 @@ def ride_crossfade_level(
     `cos²·A + sin²·B` (A y B solos, sin procesar) y se sube como mucho
     `max_boost_db`. Nunca se baja: un exceso (por ejemplo, dos bajos) lo marca la
     métrica de graves y no se tapa aquí.
+
+    Tampoco sube lo que está por debajo de `RIDE_SILENCE_DB` (colas de reverb,
+    fugas de la separación), ni un compás cuyo pico pasaría del techo del
+    limitador, y la ganancia vuelve a 1 en los dos extremos para empalmar sin
+    escalón con los cuerpos de A y B.
     """
+    mixed = np.atleast_2d(mixed)
     n = mixed.shape[1]
     win = max(1, int(bar_samples))
     hop = max(1, win // BEATS_PER_BAR)
-    if n < win:
+    solo_a, solo_b = np.atleast_2d(solo_a), np.atleast_2d(solo_b)
+    if n < win or solo_a.shape[1] < n or solo_b.shape[1] < n:
         return np.ones(n, dtype=np.float32)
     max_gain = float(10.0 ** (max_boost_db / 20.0))
+    silence = float(10.0 ** (RIDE_SILENCE_DB / 10.0))
+    ceiling = float(10.0 ** (MASTER_CEILING_DB / 20.0))
+    starts = np.arange(0, n - win + 1, hop)
 
     def power(audio: np.ndarray) -> np.ndarray:
-        sq = np.mean(np.asarray(audio, dtype=np.float64) ** 2, axis=0)
+        sq = np.mean(np.asarray(audio[:, :n], dtype=np.float64) ** 2, axis=0)
         csum = np.concatenate(([0.0], np.cumsum(sq)))
-        starts = np.arange(0, n - win + 1, hop)
-        return (csum[starts + win] - csum[starts]) / win, starts
+        return (csum[starts + win] - csum[starts]) / win
 
-    p_mix, starts = power(mixed)
-    p_a, _ = power(solo_a)
-    p_b, _ = power(solo_b)
+    p_mix, p_a, p_b = power(mixed), power(solo_a), power(solo_b)
     centers = starts + win / 2.0
     theta = centers / n * (np.pi / 2.0)
     ideal = np.cos(theta) ** 2 * p_a + np.sin(theta) ** 2 * p_b
     gains = np.ones_like(ideal)
-    audible = (ideal > 1e-8) & (p_mix > 1e-12)
+    audible = (ideal > silence) & (p_mix > silence)
     gains[audible] = np.sqrt(ideal[audible] / p_mix[audible])
-    gains = np.clip(gains, 1.0, max_gain)
-    return np.interp(np.arange(n), centers, gains).astype(np.float32)
+    peaks = np.array([float(np.max(np.abs(mixed[:, s:s + win]))) for s in starts])
+    headroom = np.where(peaks > 0.0, ceiling / np.maximum(peaks, 1e-12), max_gain)
+    gains = np.clip(np.minimum(gains, headroom), 1.0, max_gain)
+    xs = np.concatenate(([0.0], centers, [n - 1.0]))
+    ys = np.concatenate(([1.0], gains, [1.0]))
+    return np.interp(np.arange(n), xs, ys).astype(np.float32)
 
 
 def _render_long_strategy(
@@ -446,7 +460,7 @@ def _render_long_strategy(
     )
 
     vox_a_fade = fade_out_eq * harm_mute_a
-    vox_b_env = _late_fade_in(mix_len, vox_b_start / mix_len)
+    vox_b_env = _late_fade_in(mix_len, vox_b_start / max(1, mix_len))
 
     mix_a = (
         drums_a_filt * fade_out_eq

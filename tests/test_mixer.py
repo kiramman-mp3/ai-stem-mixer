@@ -702,6 +702,34 @@ class TestTransitionLevel(unittest.TestCase):
         a = rng.normal(0.0, 0.1, (2, 8 * bar)).astype(np.float32)
         loud = ride_crossfade_level(a * 2.0, a, a, bar)
         np.testing.assert_allclose(loud, 1.0)
-        silent_dip = ride_crossfade_level(a * 0.01, a, a, bar)
-        self.assertAlmostEqual(float(silent_dip.max()), 10 ** (MAX_LEVEL_RIDE_DB / 20), places=4)
+        dip = ride_crossfade_level(a * 0.3, a, a, bar)
+        self.assertAlmostEqual(float(dip.max()), 10 ** (MAX_LEVEL_RIDE_DB / 20), places=4)
+        # En los extremos vuelve a 1 para empalmar sin escalón con los cuerpos.
+        self.assertAlmostEqual(float(dip[0]), 1.0, places=4)
+        self.assertAlmostEqual(float(dip[-1]), 1.0, places=4)
         np.testing.assert_allclose(ride_crossfade_level(a[:, :10], a, a, bar), 1.0)
+        np.testing.assert_allclose(ride_crossfade_level(a, a[:, :bar], a, bar), 1.0)
+
+    def test_level_ride_skips_silence_and_respects_headroom(self) -> None:
+        from src.transitions import ride_crossfade_level
+
+        bar = 1000
+        rng = np.random.default_rng(4)
+        a = rng.normal(0.0, 0.1, (2, 8 * bar)).astype(np.float32)
+        tail = a * 1e-4  # cola de reverb a unos -80 dBFS: no se sube
+        np.testing.assert_allclose(ride_crossfade_level(tail * 0.5, tail, tail, bar), 1.0)
+        hot = np.clip(a * 8.0, -0.88, 0.88)  # picos a -1,1 dBFS: no cabe subir
+        gains = ride_crossfade_level(hot * 0.95, hot, hot, bar)
+        self.assertLess(float((np.abs(hot * 0.95) * gains).max()), 0.892)
+
+    def test_drum_roll_cut_is_not_level_ridden(self) -> None:
+        from unittest.mock import patch
+
+        from src.transitions import TransitionStrategy, render_transition_window
+
+        sr, bar = 8000, 8000
+        stems = {k: np.full((2, bar * 8), 0.1, dtype=np.float32)
+                 for k in ("vocals", "drums", "bass", "other")}
+        with patch("src.transitions.ride_crossfade_level") as ride:
+            render_transition_window(stems, stems, sr, TransitionStrategy.DRUM_ROLL_CUT, bar)
+        ride.assert_not_called()

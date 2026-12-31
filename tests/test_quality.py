@@ -108,6 +108,12 @@ class TestQuality(unittest.TestCase):
         self.assertGreater(q.mean_level_diff_db, 2.0)
         self.assertFalse(any("borde" in w for w in q.warnings))
 
+    def test_edge_jump_ignores_silent_neighbour(self) -> None:
+        body = _tone(2.0, 440.0, 0.2)
+        silence = np.zeros_like(body)
+        q = measure_transition(body, silence, body, SR, bar_samples=SR)
+        self.assertLess(q.edge_jump_db, 0.5)
+
     def test_level_dip_compares_with_ideal_crossfade(self) -> None:
         bar = SR // 2
         rng = np.random.default_rng(1)

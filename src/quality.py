@@ -46,6 +46,9 @@ LIMITER_CEILING_LINEAR: float = float(10.0 ** (MASTER_CEILING_DB / 20.0))
 # guardadas en la caché de entrenamiento (`brain_training.pair_key`).
 QUALITY_METRICS_VERSION: int = 3
 BASS_CUTOFF_HZ: float = 150.0
+# Nivel (dBFS de RMS) por debajo del cual un compás cuenta como silencio.
+SILENCE_DB: float = -60.0
+SILENCE_POWER: float = float(10.0 ** (SILENCE_DB / 10.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,12 +204,19 @@ def edge_jump_db(
         return 0.0
     edge = min(bar, n)
     jumps = []
+
+    def jump(x: np.ndarray, y: np.ndarray) -> None:
+        # Si algún lado está en silencio (fin de canción, intro muda) no hay escalón que oír.
+        lx, ly = rms_db(x), rms_db(y)
+        if lx > SILENCE_DB and ly > SILENCE_DB:
+            jumps.append(abs(lx - ly))
+
     before = np.atleast_2d(before_a)
     if before.shape[1]:
-        jumps.append(abs(rms_db(before[:, -bar:]) - rms_db(trans[:, :edge])))
+        jump(before[:, -bar:], trans[:, :edge])
     after = np.atleast_2d(after_b)
     if after.shape[1]:
-        jumps.append(abs(rms_db(trans[:, n - edge:]) - rms_db(after[:, :bar])))
+        jump(trans[:, n - edge:], after[:, :bar])
     return max(jumps, default=0.0)
 
 
@@ -230,7 +240,7 @@ def level_dip_db(
             np.cos(theta) ** 2 * _bar_power(solo_a, start, bar)
             + np.sin(theta) ** 2 * _bar_power(solo_b, start, bar)
         )
-        if ideal < 1e-8:
+        if ideal < SILENCE_POWER:
             continue
         actual = max(_bar_power(trans, start, bar), 1e-12)
         worst = max(worst, 10.0 * np.log10(ideal / actual))

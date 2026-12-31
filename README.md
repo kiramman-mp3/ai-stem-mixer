@@ -180,6 +180,7 @@ ai-stem-mixer/
     ├── test_brain_training.py # Entrenamiento con datos reales y su validación
     ├── test_db.py           # Persistencia SQLite y caché de ganancias
     ├── test_dj_brain.py     # Arquitectura, gradientes y verificación de la red
+    ├── test_dsp_ducking.py  # Ducking de B relativo a la mezcla de A
     ├── test_gui.py          # Helpers de GUI, timeline y VU reales
     ├── test_gui_app.py      # Humo de la ventana: páginas, ajustes y tutorial
     ├── test_gui_text.py     # Nombres sencillos de la interfaz
@@ -276,7 +277,7 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 148 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 153 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
 | `python -m scripts.measure_library data/medicion.json` | Mide las transiciones de la biblioteca; con `--compare antes.json` compara dos mediciones. |
 
