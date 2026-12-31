@@ -283,7 +283,7 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 168 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 170 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
 | `python -m scripts.fetch_giantsteps` | Descarga GiantSteps+ en `data/giantsteps/` (CC BY-SA 4.0, ~600 MB, no se versiona). |
 | `python -m scripts.evaluate_keys --giantsteps data/giantsteps` | Mide cada método de tonalidad; con `--csv ref.csv` (ruta, tonalidad) usa otra referencia. |

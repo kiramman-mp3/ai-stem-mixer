@@ -40,6 +40,7 @@ def _seed_track_with_stems(db: DatabaseManager, root: Path, name: str = "song.wa
         outro_end_sec=120.0,
         vocal_ratio_intro=0.1,
         vocal_ratio_outro=0.1,
+        analysis_version=ANALYSIS_VERSION,
     )
     track_id = db.upsert_track(track)
     stem_dir = root / "stems" / f"hash_{name}"
@@ -84,6 +85,30 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertIn("track_a.wav", buf2.getvalue())
             self.assertIn("1/1", buf2.getvalue())
+            self.assertNotIn("upgrade-analysis", buf2.getvalue())
+
+            (track,) = db.list_tracks()
+            db.upsert_track(dataclasses.replace(track, analysis_version=1))
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                main(["--db", str(db_path), "status"])
+            self.assertIn("Análisis antiguo en 1 pista(s)", buf3.getvalue())
+
+    def test_train_brain_refuses_outdated_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            old = db.list_tracks()[0]
+            db.upsert_track(dataclasses.replace(old, analysis_version=1))
+            err = io.StringIO()
+            with redirect_stderr(err), patch("src.brain_training.collect_samples") as collect:
+                rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 1)
+            self.assertIn("upgrade-analysis", err.getvalue())
+            collect.assert_not_called()
 
     def test_scan_command_invokes_analyzer_and_separator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

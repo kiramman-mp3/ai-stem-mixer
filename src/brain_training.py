@@ -132,11 +132,29 @@ def pair_key(a: TrackMetadata, b: TrackMetadata, bars: int) -> str:
     """Clave de caché de un par con las versiones de las métricas y del análisis.
 
     Un análisis nuevo cambia compases y cues, y con ellos las transiciones
-    medidas: sus puntuaciones guardadas ya no valen.
+    medidas: sus puntuaciones guardadas ya no valen. También entran la tonalidad
+    y el BPM, que `set-key` y `set-bpm` cambian sin tocar la versión.
     """
     return (
         f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
         f":a{a.analysis_version}.{b.analysis_version}"
+        f":k{a.camelot_code}.{b.camelot_code}:b{a.bpm:.2f}.{b.bpm:.2f}"
+    )
+
+
+def outdated_tracks(tracks: list[TrackMetadata]) -> list[TrackMetadata]:
+    """Pistas con un análisis anterior a `ANALYSIS_VERSION`.
+
+    No se entrena con ellas: el informe diría que la red vale para el análisis
+    actual aunque se midió con el antiguo.
+    """
+    return [t for t in tracks if t.analysis_version < ANALYSIS_VERSION]
+
+
+def outdated_message(count: int) -> str:
+    return (
+        f"{count} pista(s) tienen un análisis anterior; actualízalas antes de entrenar "
+        "(`upgrade-analysis` o volver a analizar la carpeta)."
     )
 
 
