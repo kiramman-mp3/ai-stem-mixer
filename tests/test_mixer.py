@@ -138,7 +138,22 @@ class _StubBrain:
 
     def predict(self, *_args: object) -> SimpleNamespace:
         self.calls += 1
-        return SimpleNamespace(strategy_name=self.suggestion)
+        return SimpleNamespace(
+            strategy_name=self.suggestion,
+            swap_point=0.45,
+            ducking_depth=0.7,
+            filter_intensity=0.4,
+        )
+
+
+class _ValidatedBrain(_StubBrain):
+    """Red falsa con la estrategia validada y, según el caso, sus parámetros."""
+
+    validated = True
+
+    def __init__(self, suggestion: str, params_validated: bool) -> None:
+        super().__init__(suggestion)
+        self.params_validated = params_validated
 
 
 class TestMixer(unittest.TestCase):
@@ -404,6 +419,28 @@ class TestMixer(unittest.TestCase):
             audio_plain, _ = sf.read(str(plain.output_path))
             audio_advised, _ = sf.read(str(advised.output_path))
             np.testing.assert_array_equal(audio_plain, audio_advised)
+
+    def test_validated_brain_params_shape_the_audio_only_when_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root)
+            overrides = {
+                (steps[0].track.file_hash, steps[1].track.file_hash): TransitionStrategy.BASS_SWAP
+            }
+            renders = {}
+            for name, params_ok in (("off", False), ("on", True)):
+                mixer = StemMixer(
+                    db, brain=_ValidatedBrain("bass_swap", params_ok), brain_decides=True
+                )
+                renders[name] = mixer.render_mix(
+                    steps, root / f"{name}.wav", strategy_overrides=overrides
+                )
+            self.assertIsNone(renders["off"].transitions[0].brain_params)
+            self.assertEqual(renders["on"].transitions[0].brain_params, (0.45, 0.7, 0.4))
+            audio_off, _ = sf.read(str(renders["off"].output_path))
+            audio_on, _ = sf.read(str(renders["on"].output_path))
+            self.assertEqual(audio_off.shape, audio_on.shape)
+            self.assertFalse(np.allclose(audio_off, audio_on))
 
     def test_transition_bars_are_configurable(self) -> None:
         sr = 8000

@@ -14,6 +14,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -412,6 +413,20 @@ class DJBrainService:
         """Informe del último entrenamiento con transiciones reales (junto a los pesos)."""
         return self.weights_path.with_suffix(".json")
 
+    def _real_training_meta(self) -> dict[str, Any]:
+        """Informe real vigente, o {} si no hay, está dañado o usa otras métricas."""
+        if not self._is_trained or not self.metadata_path.is_file():
+            return {}
+        try:
+            meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(meta, dict):
+            return {}
+        if meta.get("quality_metrics_version") != QUALITY_METRICS_VERSION:
+            return {}
+        return meta
+
     @property
     def validated(self) -> bool:
         """True si la red ganó a las reglas en pares reales que no vio al entrenar.
@@ -419,15 +434,13 @@ class DJBrainService:
         La validación solo vale con las métricas con que se midió: si cambió
         `QUALITY_METRICS_VERSION`, hay que volver a ejecutar `train-brain`.
         """
-        if not self._is_trained or not self.metadata_path.is_file():
-            return False
-        try:
-            meta = json.loads(self.metadata_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        if meta.get("quality_metrics_version") != QUALITY_METRICS_VERSION:
-            return False
-        return bool(meta.get("validated", False))
+        return bool(self._real_training_meta().get("validated", False))
+
+    @property
+    def params_validated(self) -> bool:
+        """True si sus parámetros (swap, ducking, filtro) sonaron mejor que los de
+        por defecto en pares reales. Es independiente de `validated`."""
+        return bool(self._real_training_meta().get("params_validated", False))
 
     def save_real_training(self, report: dict[str, object]) -> None:
         """Guarda pesos e informe tras ajustar la red con transiciones reales."""
