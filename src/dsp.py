@@ -12,6 +12,8 @@ import shutil
 
 import numpy as np
 
+from src.config import MASTER_CEILING_DB
+
 logger = logging.getLogger(__name__)
 
 
@@ -269,34 +271,41 @@ def fit_stem_gains(
     return {k: float(np.clip(g, 0.05, 4.0)) for k, g in zip(names, gains)}
 
 
-def soft_limit_master(
+def limit_peaks(
     audio: np.ndarray,
     sample_rate: int,
-    ceiling_db: float = -0.5,
+    ceiling_db: float = MASTER_CEILING_DB,
     lookahead_ms: float = 5.0,
     release_db_per_sec: float = 30.0,
-) -> np.ndarray:
-    """Limitador de picos con anticipación: no toca la señal que no pasa del techo.
+    initial_attenuation_db: float = 0.0,
+) -> tuple[np.ndarray, float]:
+    """Limitador de picos con anticipación; devuelve el audio y la atenuación final.
 
     1. Atenuación necesaria por muestra (en dB) para que el pico estéreo quede en
        `ceiling_db`; cero bajo el techo.
     2. Release lineal en dB: la atenuación baja `release_db_per_sec` por segundo.
        Es `max_k(req[k] - r·(n-k))`, que se calcula con un máximo acumulado sin
-       bucles por muestra.
+       bucles por muestra. `initial_attenuation_db` es la atenuación con la que
+       terminó el bloque anterior, para que el release continúe entre bloques.
     3. Anticipación: máximo hacia delante en `lookahead_ms` y media móvil causal
        de la misma longitud. Cada ventana de la media contiene el pico, así que
        la atenuación llega completa a él y la ganancia baja en rampa, sin clics.
 
-    Ambos canales reciben la misma ganancia para no mover la imagen estéreo.
+    Solo se atenúan los picos y las rampas de anticipación y release que los
+    rodean; el resto de la señal sale idéntico. Ambos canales reciben la misma
+    ganancia para no mover la imagen estéreo.
     """
+    if release_db_per_sec <= 0.0:
+        raise ValueError("release_db_per_sec debe ser positivo.")
     stereo = _ensure_stereo(audio)
     n = stereo.shape[1]
+    initial = max(0.0, float(initial_attenuation_db))
     if n == 0:
-        return stereo
+        return stereo, initial
     ceiling_linear = float(10.0 ** (ceiling_db / 20.0))
     peak = np.max(np.abs(stereo), axis=0).astype(np.float64)
-    if float(np.max(peak)) <= ceiling_linear:
-        return stereo.astype(np.float32)
+    if initial <= 0.0 and float(np.max(peak)) <= ceiling_linear:
+        return stereo.astype(np.float32), 0.0
 
     from scipy.ndimage import maximum_filter1d, uniform_filter1d
 
@@ -304,6 +313,8 @@ def soft_limit_master(
     rate = float(release_db_per_sec) / float(sample_rate)
     ramp = rate * np.arange(n, dtype=np.float64)
     released = np.maximum.accumulate(required + ramp) - ramp
+    if initial > 0.0:
+        released = np.maximum(released, initial - rate - ramp)
 
     look = max(1, int(round(lookahead_ms * 1e-3 * sample_rate)))
     # Ventana [k, k + look] y media de [k - look, k]: ambas incluyen el pico.
@@ -312,12 +323,23 @@ def soft_limit_master(
     )
     smoothed = uniform_filter1d(ahead, size=look + 1, origin=look // 2, mode="nearest")
     attenuation = np.maximum(smoothed, required)
+    # La suma deslizante de uniform_filter1d deja residuos de ~1e-9 dB.
+    attenuation[attenuation < 1e-6] = 0.0
 
-    gain = np.power(10.0, -attenuation / 20.0)
-    out = stereo.astype(np.float64) * gain
+    gain = np.power(10.0, -attenuation / 20.0).astype(np.float32)
+    out = stereo.astype(np.float32) * gain
     # Red de seguridad contra el redondeo; con la atenuación de arriba no actúa.
     np.clip(out, -ceiling_linear, ceiling_linear, out=out)
-    return out.astype(np.float32)
+    return out, float(released[-1])
+
+
+def soft_limit_master(
+    audio: np.ndarray,
+    sample_rate: int,
+    ceiling_db: float = MASTER_CEILING_DB,
+) -> np.ndarray:
+    """`limit_peaks` para un bloque aislado (sin estado previo)."""
+    return limit_peaks(audio, sample_rate, ceiling_db=ceiling_db)[0]
 
 
 def _linear_fade(length: int, start: float, end: float) -> np.ndarray:

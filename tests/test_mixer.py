@@ -205,6 +205,28 @@ class TestMixer(unittest.TestCase):
         stereo = np.vstack([tone, tone]).astype(np.float32)
         np.testing.assert_array_equal(soft_limit_master(stereo, sr, ceiling_db=-1.0), stereo)
 
+    def test_limit_peaks_carries_release_across_blocks(self) -> None:
+        from src.dsp import limit_peaks
+
+        sr = 44100
+        quiet = np.full((2, sr), 0.3, dtype=np.float32)
+        out, state = limit_peaks(quiet, sr, initial_attenuation_db=6.0, release_db_per_sec=30.0)
+        # Empieza atenuado ~6 dB y se recupera a 30 dB/s, sin saltar a 0 dB.
+        self.assertAlmostEqual(float(out[0, 0]), 0.3 * 10 ** (-6.0 / 20.0), places=3)
+        self.assertTrue(np.all(np.diff(out[0]) >= -1e-7))
+        np.testing.assert_array_equal(out[:, sr // 2:], quiet[:, sr // 2:])
+        self.assertEqual(state, 0.0)
+
+    def test_splices_never_exceed_the_louder_side(self) -> None:
+        from src.mixer import _splice_fades
+
+        fade_out, fade_in = _splice_fades(661)
+        np.testing.assert_allclose(fade_out + fade_in, 1.0, atol=1e-6)
+        ceiling = float(10.0 ** (-1.0 / 20.0))
+        a = np.full((2, 3000), ceiling, dtype=np.float32)
+        joined = StemMixer._concat_with_micro_xfade([a, a.copy()], 661)
+        self.assertLessEqual(float(np.max(np.abs(joined))), ceiling + 1e-6)
+
     def test_soft_limit_master_ramps_gain_and_keeps_stereo_image(self) -> None:
         sr = 44100
         t = np.arange(sr, dtype=np.float64) / sr
@@ -350,6 +372,10 @@ class TestMixer(unittest.TestCase):
             self.assertIsNotNone(res.master_peak_dbfs)
             assert res.master_peak_dbfs is not None
             self.assertLessEqual(res.master_peak_dbfs, -0.9)  # techo del limitador: -1 dBFS
+            # El pico informado es el del archivo escrito, empalmes incluidos.
+            written, _ = sf.read(str(out_wav), dtype="float64", always_2d=True)
+            written_peak = 20.0 * np.log10(float(np.max(np.abs(written))))
+            self.assertAlmostEqual(res.master_peak_dbfs, written_peak, delta=0.05)
             self.assertGreater(res.duration_sec, 10.0)
             # stem_gains debe haberse cacheado en SQLite
             rec1 = db.get_stems_by_hash("h_1")
