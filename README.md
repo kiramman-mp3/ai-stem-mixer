@@ -375,6 +375,9 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 - [x] BPM exacto desde la rejilla de beats (`refine-bpm`) y corrección manual (`set-bpm`).
 - [x] Inicio de compás estimado por bombo y armonía, también en las rejillas de Rekordbox y Serato (`upgrade-analysis`).
 - [x] Métricas objetivas por transición e informe JSON.
+- [x] Nivel estable dentro del cruce: fades de potencia constante, ducking relativo y compensación de hasta +3 dB (bajón medio de 3,6 a 0,7 dB en 30 pares).
+- [x] Tonalidad con el perfil `edma` por tramos sobre la parte armónica, medida en GiantSteps+ (0,682 MIREX frente a 0,621), y corrección manual (`set-key`).
+- [x] CI en GitHub Actions (flake8 y pytest).
 - [x] Beatmatching medido sobre el audio y fase alineada por bombos (de 176 a 24 ms en el peor par medido).
 - [x] `drum_roll_cut` con loop de batería de 4 compases y redoble.
 - [x] `DeepDJTransitionNet` entrenada con transiciones reales; con la validación sin las canciones de cada par aún no gana a las reglas (0,450 frente a 0,456).
@@ -382,6 +385,7 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 - [x] Exportación a Rekordbox XML y a Serato en copias etiquetadas.
 - [x] Interfaz guiada en cuatro pasos, pestaña de Ajustes, tutorial del primer inicio y renderizado nítido con escalado de pantalla.
 - [ ] Detectar automáticamente los errores de BPM 3:2 y 2:1 durante el análisis.
+- [ ] Comprobar de oído la alineación de compases del análisis v2.
 - [ ] Repetir el entrenamiento de la red con otras bibliotecas y valoraciones de oído.
 - [ ] Separación en la NPU Intel AI Boost (hoy compila, pero devuelve stems con ~34 % de error y no es más rápida que la CPU).
 - [ ] Comprobar las copias exportadas abriéndolas en Serato DJ.
@@ -393,7 +397,7 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 206 |
+| Johan Rodríguez | 247 |
 
 ---
 
