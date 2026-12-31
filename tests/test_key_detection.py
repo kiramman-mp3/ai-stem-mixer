@@ -73,10 +73,21 @@ class TestKeyDetection(unittest.TestCase):
         self.assertEqual(bounds[-1][1], 400)
         self.assertEqual(segment_bounds(100, 10.0, None, fallback_sec=4.0)[:2], [(0, 40), (40, 80)])
 
+    def test_segments_skip_empty_and_non_finite(self) -> None:
+        chroma = np.zeros((12, 30))
+        chroma[[9, 0, 4], :20] = 1.0  # A menor en las 20 primeras tramas
+        chroma[:, 20:25] = np.nan
+        bounds = [(0, 20), (20, 25), (25, 30), (30, 30)]
+        name, _, confidence = estimate_key_segments(chroma, bounds, "krumhansl")
+        self.assertEqual(name, "A minor")
+        self.assertTrue(np.isfinite(confidence))
+        self.assertEqual(estimate_key_segments(np.zeros((12, 10)), [(0, 10)])[0], "C major")
+
     def test_mirex_score(self) -> None:
         self.assertEqual(mirex_score("A minor", "A minor"), 1.0)
         self.assertEqual(mirex_score("E minor", "A minor"), 0.5)
-        self.assertEqual(mirex_score("D minor", "A minor"), 0.5)
+        # Como mir_eval: solo la quinta por encima de la referencia vale 0,5.
+        self.assertEqual(mirex_score("D minor", "A minor"), 0.0)
         self.assertEqual(mirex_score("C major", "A minor"), 0.3)
         self.assertEqual(mirex_score("A minor", "C major"), 0.3)
         self.assertEqual(mirex_score("A major", "A minor"), 0.2)

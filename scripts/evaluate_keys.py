@@ -76,14 +76,26 @@ def load_giantsteps(root: Path) -> list[tuple[Path, str]]:
 
 
 def load_csv(path: Path) -> list[tuple[Path, str]]:
+    """Filas (ruta, tonalidad); se saltan la cabecera y las tonalidades que no se entienden."""
+    items = []
     with path.open(encoding="utf-8", newline="") as fh:
-        return [(Path(row[0]), row[1]) for row in csv.reader(fh) if len(row) >= 2 and row[1]]
+        for row in csv.reader(fh):
+            if len(row) < 2:
+                continue
+            try:
+                parse_key_name(row[1])
+            except ValueError:
+                continue
+            items.append((Path(row[0]), row[1]))
+    return items
 
 
 def chroma_features(audio: Path, cache_dir: Path) -> dict[str, np.ndarray]:
     """Chroma CQT (12, tramas) de la mezcla y de su parte armónica, con caché."""
     import hashlib
 
+    # La clave es solo la ruta: si cambian el audio, HOP o ANALYSIS_SAMPLE_RATE,
+    # borra la carpeta de caché (data/key_eval_cache/).
     tag = hashlib.sha1(str(audio.resolve()).encode("utf-8")).hexdigest()[:16]
     cached = cache_dir / f"{tag}.npz"
     if cached.is_file():

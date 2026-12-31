@@ -70,10 +70,14 @@ def safe_extract(archive: Path, dest: Path) -> int:
     root = dest.resolve()
     count = 0
     with zipfile.ZipFile(archive) as zf:
+        # Se validan todas las entradas antes de escribir nada.
+        plan = []
         for member in zf.infolist():
             out = (root / safe_name(member.filename)).resolve()
-            if root != out and root not in out.parents:
+            if root not in out.parents and not (member.is_dir() and out == root):
                 raise RuntimeError(f"Entrada fuera de la carpeta: {member.filename}")
+            plan.append((member, out))
+        for member, out in plan:
             if member.is_dir():
                 out.mkdir(parents=True, exist_ok=True)
                 continue

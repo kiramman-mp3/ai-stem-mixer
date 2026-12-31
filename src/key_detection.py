@@ -168,17 +168,21 @@ def estimate_key_segments(
     """(tonalidad, Camelot, confianza) votando por tramos del chroma `(12, tramas)`.
 
     Cada tramo suma sus correlaciones con las 24 tonalidades, ponderadas por su
-    energía armónica (un tramo casi en silencio apenas cuenta). La confianza es
-    la ventaja de la ganadora sobre la segunda, en la escala de la correlación.
+    número de tramas: `chroma_cqt` normaliza cada trama, así que su suma no mide
+    energía. Los tramos vacíos, sin armonía o con valores no finitos no cuentan.
+    La confianza es la ventaja de la ganadora sobre la segunda, en la escala de
+    la correlación.
     """
     chroma = np.asarray(chroma, dtype=np.float64)
     total = np.zeros(24)
     weight_sum = 0.0
     for a, b in bounds:
-        seg = chroma[:, a:b].mean(axis=1)
-        weight = float(seg.sum())
-        if weight <= 1e-9:
+        if b <= a:
             continue
+        seg = chroma[:, a:b].mean(axis=1)
+        if not np.all(np.isfinite(seg)) or float(seg.sum()) <= 1e-9:
+            continue
+        weight = float(b - a)
         total += weight * key_scores(seg, profile)
         weight_sum += weight
     if weight_sum <= 0.0:
@@ -190,13 +194,17 @@ def estimate_key_segments(
 
 
 def mirex_score(estimated: str, reference: str) -> float:
-    """Puntuación MIREX: 1 exacta, 0,5 quinta, 0,3 relativa, 0,2 paralela, 0 otra."""
+    """Puntuación MIREX: 1 exacta, 0,5 quinta, 0,3 relativa, 0,2 paralela, 0 otra.
+
+    Como `mir_eval.key.weighted_score`, la quinta solo cuenta si la estimada está
+    una quinta justa por encima de la referencia (no por debajo).
+    """
     ep, em = parse_key_name(estimated)
     rp, rm = parse_key_name(reference)
     e, r = PITCH_CLASSES.index(ep), PITCH_CLASSES.index(rp)
     if (e, em) == (r, rm):
         return 1.0
-    if em == rm and (e - r) % 12 in (5, 7):
+    if em == rm and (e - r) % 12 == 7:
         return 0.5
     if em != rm:
         # Relativa: la menor está 3 semitonos por debajo de su mayor.

@@ -516,6 +516,9 @@ def handle_set_key(args: argparse.Namespace, db: DatabaseManager) -> int:
     if not args.auto and not args.key:
         print("Error: indica la tonalidad (por ejemplo 8A) o usa --auto.", file=sys.stderr)
         return 1
+    if args.auto and args.key:
+        print("Error: usa una tonalidad o --auto, no las dos cosas.", file=sys.stderr)
+        return 1
     track = _find_unique_track(db, args.track)
     if track is None:
         return 1

@@ -317,6 +317,9 @@ class TestSetKey(unittest.TestCase):
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "13A"]), 1)
                 self.assertEqual(main(["--db", str(db_path), "set-key", "tema"]), 1)
+                self.assertEqual(
+                    main(["--db", str(db_path), "set-key", "tema", "8A", "--auto"]), 1
+                )
                 self.assertEqual(main(["--db", str(db_path), "set-key", "nada", "8A"]), 1)
 
 

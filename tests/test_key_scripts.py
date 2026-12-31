@@ -7,7 +7,7 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.evaluate_keys import giantsteps_label
+from scripts.evaluate_keys import giantsteps_label, load_csv
 from scripts.fetch_giantsteps import safe_extract, safe_name
 
 
@@ -19,6 +19,13 @@ class TestKeyScripts(unittest.TestCase):
         self.assertIsNone(giantsteps_label("A other"))
         self.assertIsNone(giantsteps_label("X"))
         self.assertIsNone(giantsteps_label(""))
+
+    def test_load_csv_skips_header_and_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ref.csv"
+            lines = ["archivo,tonalidad", "a.flac,B minor", "b.flac,???", "c.flac"]
+            path.write_text("\n".join(lines) + "\n", "utf-8")
+            self.assertEqual(load_csv(path), [(Path("a.flac"), "B minor")])
 
     def test_safe_extract_sanitizes_and_blocks_traversal(self) -> None:
         self.assertEqual(safe_name("keys/Tema (Edit)*.txt"), "keys/Tema (Edit)_.txt")
@@ -33,9 +40,13 @@ class TestKeyScripts(unittest.TestCase):
             bad = root / "bad.zip"
             with zipfile.ZipFile(bad, "w") as zf:
                 zf.writestr("../fuera.txt", "x")
+            with zipfile.ZipFile(bad, "a") as zf:
+                zf.writestr("antes.txt", "x")
             with self.assertRaises(RuntimeError):
                 safe_extract(bad, root / "out")
             self.assertFalse((root / "fuera.txt").exists())
+            # Nada se escribe si alguna entrada es mala.
+            self.assertFalse((root / "out" / "antes.txt").exists())
 
 
 if __name__ == "__main__":
