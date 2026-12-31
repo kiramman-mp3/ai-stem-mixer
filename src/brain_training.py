@@ -128,8 +128,15 @@ class RealTrainingReport:
 
 
 def pair_key(a: TrackMetadata, b: TrackMetadata, bars: int) -> str:
-    """Clave de caché de un par; incluye la versión de las métricas de calidad."""
-    return f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+    """Clave de caché de un par con las versiones de las métricas y del análisis.
+
+    Un análisis nuevo cambia compases y cues, y con ellos las transiciones
+    medidas: sus puntuaciones guardadas ya no valen.
+    """
+    return (
+        f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+        f":a{a.analysis_version}.{b.analysis_version}"
+    )
 
 
 def choose_pairs(
