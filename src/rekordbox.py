@@ -79,7 +79,7 @@ def _track_element(track_id: int, track: TrackMetadata) -> ET.Element:
             "Location": file_location(track.file_path),
         },
     )
-    first_beat = track.beat_grid[0] if track.beat_grid else 0.0
+    first_beat = track.first_downbeat_sec  # Battito=1: el marcador es el 1 del compás
     ET.SubElement(
         el,
         "TEMPO",
