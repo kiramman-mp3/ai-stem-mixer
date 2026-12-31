@@ -11,8 +11,10 @@ from src.key_detection import (
     camelot_of,
     estimate_key,
     estimate_key_segments,
+    key_from_camelot,
     key_scores,
     mirex_score,
+    normalize_key_input,
     parse_key_name,
     segment_bounds,
 )
@@ -34,6 +36,13 @@ class TestKeyDetection(unittest.TestCase):
         self.assertEqual(parse_key_name("G# major"), ("Ab", "major"))
         with self.assertRaises(ValueError):
             parse_key_name("H major")
+
+    def test_camelot_input(self) -> None:
+        self.assertEqual(key_from_camelot("8a"), "A minor")
+        self.assertEqual(normalize_key_input("12B"), ("E major", "12B"))
+        self.assertEqual(normalize_key_input("Am"), ("A minor", "8A"))
+        with self.assertRaises(ValueError):
+            normalize_key_input("13A")
 
     def test_camelot(self) -> None:
         self.assertEqual(camelot_of("A minor"), "8A")

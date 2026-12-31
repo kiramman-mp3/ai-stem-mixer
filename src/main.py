@@ -20,8 +20,9 @@ from src.config import (
     MAX_BPM,
     MIN_BPM,
 )
-from src.db import DatabaseManager
+from src.db import DatabaseManager, TrackMetadata
 from src.housekeeping import find_cleanup_targets, remove_targets
+from src.key_detection import normalize_key_input
 from src.dsp import TimeStretchUnavailableError
 from src.mixer import MixRenderResult, StemMixer
 from src.separator import StemSeparator, stems_exist_on_disk
@@ -169,6 +170,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     set_bpm_cmd.add_argument("track", help="Parte del nombre del archivo; debe ser única.")
     set_bpm_cmd.add_argument("bpm", type=float, help="Tempo real aproximado de la pista.")
+
+    set_key_cmd = subparsers.add_parser(
+        "set-key",
+        help="Fija a mano la tonalidad de una pista (Camelot como 8A o nombre como 'A minor').",
+    )
+    set_key_cmd.add_argument("track", help="Parte del nombre del archivo; debe ser única.")
+    set_key_cmd.add_argument(
+        "key", nargs="?", help="Código Camelot (8A, 11B) o tonalidad (A minor, F#m)."
+    )
+    set_key_cmd.add_argument(
+        "--auto",
+        action="store_true",
+        help="Vuelve a la tonalidad estimada; la próxima actualización del análisis la recalcula.",
+    )
 
     subparsers.add_parser(
         "upgrade-analysis",
@@ -482,6 +497,46 @@ def handle_set_bpm(args: argparse.Namespace, db: DatabaseManager) -> int:
     return 0
 
 
+def _find_unique_track(db: DatabaseManager, needle: str) -> TrackMetadata | None:
+    """La única pista cuyo nombre contiene `needle`, o None (con el error ya impreso)."""
+    matches = [t for t in db.list_tracks() if needle.lower() in t.file_name.lower()]
+    if len(matches) != 1:
+        names = ", ".join(t.file_name for t in matches[:5]) or "ninguna"
+        print(f"Error: '{needle}' coincide con {len(matches)} pistas ({names}).", file=sys.stderr)
+        return None
+    return matches[0]
+
+
+def handle_set_key(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `set-key <pista> <tonalidad>`: corrige la tonalidad y la protege.
+
+    Con `--auto` la pista vuelve a contar como estimada; su tonalidad se recalcula
+    en la próxima actualización del análisis (`upgrade-analysis` o `scan --force`).
+    """
+    if not args.auto and not args.key:
+        print("Error: indica la tonalidad (por ejemplo 8A) o usa --auto.", file=sys.stderr)
+        return 1
+    track = _find_unique_track(db, args.track)
+    if track is None:
+        return 1
+    if args.auto:
+        updated = dataclasses.replace(track, key_source="auto", analysis_version=1)
+        db.upsert_track(updated)
+        print(f"[set-key] {track.file_name}: vuelve a la tonalidad estimada "
+              "en el próximo análisis.")
+        return 0
+    try:
+        name, camelot = normalize_key_input(args.key)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    db.upsert_track(
+        dataclasses.replace(track, key_musical=name, camelot_code=camelot, key_source="manual")
+    )
+    print(f"[set-key] {track.file_name}: {track.camelot_code} -> {camelot} ({name}), manual.")
+    return 0
+
+
 def handle_upgrade_analysis(db: DatabaseManager) -> int:
     """Ejecuta `upgrade-analysis` sobre toda la biblioteca indexada."""
     done, failed = AudioAnalyzer(db).upgrade_outdated(
@@ -544,6 +599,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_set_bpm(args, db)
     if args.command == "refine-bpm":
         return handle_refine_bpm(db)
+    if args.command == "set-key":
+        return handle_set_key(args, db)
     if args.command == "upgrade-analysis":
         return handle_upgrade_analysis(db)
     if args.command == "status":

@@ -73,6 +73,27 @@ def camelot_of(name: str) -> str:
     return (CAMELOT_MAJOR if mode == "major" else CAMELOT_MINOR)[pitch]
 
 
+def key_from_camelot(code: str) -> str:
+    """'A minor' desde '8A' (acepta mayúsculas o minúsculas). Error si no existe."""
+    wanted = code.strip().upper()
+    for table, mode in ((CAMELOT_MAJOR, "major"), (CAMELOT_MINOR, "minor")):
+        for pitch, camelot in table.items():
+            if camelot == wanted:
+                return f"{pitch} {mode}"
+    raise ValueError(f"Código Camelot no válido: {code!r}")
+
+
+def normalize_key_input(text: str) -> tuple[str, str]:
+    """(tonalidad, Camelot) desde un código Camelot ('8A') o un nombre ('A minor', 'Am')."""
+    stripped = text.strip()
+    if stripped[:-1].isdigit() and stripped[-1:].upper() in ("A", "B"):
+        name = key_from_camelot(stripped)
+    else:
+        pitch, mode = parse_key_name(stripped)
+        name = f"{pitch} {mode}"
+    return name, camelot_of(name)
+
+
 def parse_key_name(text: str) -> tuple[str, str]:
     """('A', 'minor') desde 'A minor', 'a min', 'G# major', 'Bbm'... Error si no se entiende."""
     raw = text.strip().replace("\t", " ")

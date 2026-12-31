@@ -187,11 +187,12 @@ class TestDatabaseManager(unittest.TestCase):
             db.upsert_track(_sample_track())
             conn = sqlite3.connect(path)  # esquema anterior: sin la columna
             conn.execute("ALTER TABLE tracks DROP COLUMN analysis_version;")
+            conn.execute("ALTER TABLE tracks DROP COLUMN key_source;")
             conn.commit()
             conn.close()
             migrated = DatabaseManager(path)
             (track,) = migrated.list_tracks()
-            self.assertEqual(track.analysis_version, 1)
+            self.assertEqual((track.analysis_version, track.key_source), (1, "auto"))
             migrated.upsert_track(dataclasses.replace(track, analysis_version=2))
             self.assertEqual(migrated.list_tracks()[0].analysis_version, 2)
 
