@@ -626,11 +626,13 @@ class StemMixer:
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis,
             is_cut=strategy == TransitionStrategy.DRUM_ROLL_CUT,
         )
-        # Solo si decidió la red: con una estrategia forzada o un corte no se aplican.
+        # Solo si decidió la red: con una estrategia forzada, con el respaldo de las
+        # reglas o con una estrategia que no usa parámetros, no se aplican.
         uses_params = (
             self.brain_params
             and prediction is not None
             and strategy_override is None
+            and brain_choice == strategy.value
             and strategy.value in BRAIN_PARAM_STRATEGIES
         )
         params = brain_render_params(prediction) if uses_params else None

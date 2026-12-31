@@ -500,6 +500,9 @@ class DJBrainService:
         los datos sintéticos y el orden de los lotes salen de ella.
         """
         torch.manual_seed(seed)
+        # Desde aquí los pesos en memoria no son los del informe ni están entrenados.
+        self.begin_weights_change()
+        self._is_trained = False
         self.model = DeepDJTransitionNet().to(self.device)
         generator = torch.Generator(device=self.device).manual_seed(seed)
         seqs, ctxs, y_strat, y_params = _generate_curriculum_dataset(

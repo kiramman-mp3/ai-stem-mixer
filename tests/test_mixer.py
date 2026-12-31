@@ -452,6 +452,15 @@ class TestMixer(unittest.TestCase):
             self.assertEqual(forced.transitions[0].strategy, TransitionStrategy.BASS_SWAP)
             self.assertIsNone(forced.transitions[0].brain_params)
 
+            # La red propone un corte en un par que cuadra: deciden las reglas, sin parámetros.
+            fallback = StemMixer(
+                db, brain=_ValidatedBrain("drum_roll_cut", True), brain_decides=True
+            ).render_mix(steps, root / "fallback.wav")
+            self.assertNotEqual(
+                fallback.transitions[0].strategy, TransitionStrategy.DRUM_ROLL_CUT
+            )
+            self.assertIsNone(fallback.transitions[0].brain_params)
+
     def test_transition_bars_are_configurable(self) -> None:
         sr = 8000
         bar = int(sr * 2.0)  # 120 BPM

@@ -94,9 +94,15 @@ class RealTrainingReport:
             f"red {self.net_score:.3f} vs reglas {self.rules_score:.3f} "
             f"(máximo posible {self.oracle_score:.3f}) | {verdict}"
         )
-        if self.params_pairs and self.params_score is not None:
+        if (
+            self.params_pairs
+            and self.params_score is not None
+            and self.default_params_score is not None
+        ):
             if not self.validated:
                 p_verdict = "no se usan (solo con la red validada)"
+            elif self.params_pairs < MIN_VALIDATION_PAIRS:
+                p_verdict = f"no se usan (hacen falta {MIN_VALIDATION_PAIRS} pares)"
             elif self.params_validated:
                 p_verdict = "se usan"
             else:
@@ -200,7 +206,7 @@ def collect_samples(
     La caché se guarda tras cada par nuevo, así que un entrenamiento
     interrumpido continúa donde se quedó.
     """
-    if brain is not None and not brain.is_trained:
+    if pairs and brain is not None and not brain.is_trained:
         if on_progress:
             on_progress("Preentrenando el cuerpo de la red con las reglas...")
         brain.train_curriculum()
