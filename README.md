@@ -397,7 +397,7 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 
 | Contribuidor | Commits |
 | :--- | :---: |
-| Johan Rodríguez | 247 |
+| Johan Rodríguez | 251 |
 
 ---
 
