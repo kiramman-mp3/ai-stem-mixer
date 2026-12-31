@@ -75,6 +75,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
 - Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
+- Si no hay ningún motor de time-stretch que conserve el tono (`pedalboard` o `pyrubberband` + `rubberband`), el render falla con `TimeStretchUnavailableError` y un mensaje claro. No se remuestrea, porque eso cambia el tono.
 - Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
 - `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
 - Secuenciador: 2-opt con la matriz completa de mejoras en numpy (sumas prefijas en ambos sentidos, porque el coste no es simétrico). ~0,3 s con 100 pistas y ~20 s con 300; la GUI lo calcula en su hilo principal, válido mientras la biblioteca no pase de unas 200 pistas.
