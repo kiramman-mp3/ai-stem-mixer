@@ -829,7 +829,19 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
         report_cb(rep.summary)
 
     def _run_train_brain(self, report_cb: Any) -> None:
-        """Mide transiciones reales de la biblioteca y ajusta la red (se ejecuta en un hilo)."""
+        """Botón «Entrenar» del monitor (hilo de Tk): bloquea la app y lanza el hilo.
+
+        El entrenamiento modifica la red que usan los renders, así que mientras
+        dura no se puede analizar ni mezclar; reproducir lo ya creado, sí.
+        """
+        if self._busy:
+            report_cb("Espera a que termine la tarea en curso para entrenar la red.")
+            return
+        self._set_busy(True, "Entrenando la red con tus transiciones…")
+        threading.Thread(target=self._train_brain_worker, args=(report_cb,), daemon=True).start()
+
+    def _train_brain_worker(self, report_cb: Any) -> None:
+        """Mide transiciones reales de la biblioteca y ajusta la red (hilo de trabajo)."""
         from src.brain_training import choose_pairs, collect_samples, train_on_real
 
         def progress(msg: str) -> None:
@@ -854,6 +866,7 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
             self._events.put(("brain_trained", None))
         except Exception as exc:
             report_cb(f"Error entrenando DeepDJNet: {exc}")
+            self._events.put(("brain_failed", str(exc)))
 
     def _open_nn_monitor(self) -> None:
         if self._nn_window is not None and self._nn_window.winfo_exists():
@@ -936,7 +949,13 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
                 self._status("Exportación terminada")
                 messagebox.showinfo("Exportación terminada", str(payload))
             elif kind == "brain_trained":
+                self._set_busy(False)
                 self._update_brain_status()
+                self._status("Entrenamiento de la red terminado")
+            elif kind == "brain_failed":
+                self._set_busy(False)
+                self._log(f"[ERROR] Entrenamiento de DeepDJNet: {payload}")
+                self._status("No se pudo entrenar la red (detalles en el registro)", ACCENT_WARN)
             elif kind == "error":
                 self._set_busy(False)
                 self._status("Algo salió mal (detalles en Ajustes › registro técnico)", "#ef4444")
