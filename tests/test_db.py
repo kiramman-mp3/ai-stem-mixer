@@ -94,6 +94,50 @@ class TestDatabaseManager(unittest.TestCase):
         assert refetched is not None
         self.assertEqual(refetched.stem_gains, gains)
 
+    def _stems_for(self, track_id: int, file_hash: str) -> None:
+        self.db.upsert_stems_cache(
+            StemCacheRecord(
+                track_id=track_id,
+                file_hash=file_hash,
+                model_name="htdemucs",
+                cache_dir=f"/cache/{file_hash}",
+                vocals_path=f"/cache/{file_hash}/vocals.wav",
+                drums_path=f"/cache/{file_hash}/drums.wav",
+                bass_path=f"/cache/{file_hash}/bass.wav",
+                other_path=f"/cache/{file_hash}/other.wav",
+                sample_rate=44100,
+                normalized_peak_db=-1.0,
+            )
+        )
+
+    def test_changed_file_at_same_path_keeps_id_and_drops_old_stems(self) -> None:
+        # Editar las etiquetas cambia el hash pero no la ruta.
+        old_id = self.db.upsert_track(_sample_track("old", "/music/song.wav"))
+        self._stems_for(old_id, "old")
+
+        new_id = self.db.upsert_track(_sample_track("new", "/music/song.wav"))
+
+        self.assertEqual(new_id, old_id)
+        self.assertEqual(len(self.db.list_tracks()), 1)
+        self.assertIsNone(self.db.get_track_by_hash("old"))
+        self.assertIsNotNone(self.db.get_track_by_hash("new"))
+        # Los stems eran del contenido anterior: hay que volver a separar.
+        self.assertIsNone(self.db.get_stems_by_hash("old"))
+        self.assertEqual(len(self.db.list_tracks_without_stems()), 1)
+
+    def test_changed_file_matching_another_track_replaces_stale_row(self) -> None:
+        # El archivo de a.wav pasa a ser idéntico al de b.wav.
+        self.db.upsert_track(_sample_track("hash_a", "/music/a.wav"))
+        b_id = self.db.upsert_track(_sample_track("hash_b", "/music/b.wav"))
+
+        result_id = self.db.upsert_track(_sample_track("hash_b", "/music/a.wav"))
+
+        self.assertEqual(result_id, b_id)
+        self.assertIsNone(self.db.get_track_by_hash("hash_a"))
+        moved = self.db.get_track_by_path("/music/a.wav")
+        assert moved is not None
+        self.assertEqual(moved.file_hash, "hash_b")
+
 
 if __name__ == "__main__":
     unittest.main()
