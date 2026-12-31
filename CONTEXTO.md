@@ -75,6 +75,8 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
 - Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
+- Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
+- `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
 - La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere.
 - OpenVINO: la NPU se probó y se descartó (lenta e imprecisa).
 - Textos de código, comentarios y CLI en español.
@@ -85,8 +87,8 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
   - El secuenciador es O(n⁴): ~16 s con 100 pistas, y la GUI lo ejecuta en el hilo principal.
-  - `soft_limit_master` es una curva de saturación por muestra a partir de −3,5 dBFS, no un limitador transparente.
   - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.
   - El entrenamiento de la red no bloquea la GUI (`_busy`) y comparte el modelo con los renders.
+  - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
   - Textos desfasados: la ayuda de `--transition-bars` dice que `drum_roll_cut` dura 2 compases (son 4); `rekordbox.py` dice que no hay export a Serato.
 - Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.
