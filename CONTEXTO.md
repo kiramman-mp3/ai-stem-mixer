@@ -17,7 +17,7 @@ AI Stem-Mixer es un DJ automático local: analiza una carpeta de música (MP3/FL
 ## Arquitectura
 
 ```
-scan:      archivo -> analyzer (BPM, rejilla, Camelot, intro/outro, frases) -> db.tracks
+scan:      archivo -> analyzer (BPM, rejilla, inicio de compás, Camelot, intro/outro, frases) -> db.tracks
            -> separator (Demucs, normalización conjunta) -> stems_cache + db.stems_cache
 build-mix: db -> sequencer (matriz de costes, vecino más cercano + 2-opt vectorizado) -> plan
            -> mixer.StemMixer (2 pistas en RAM a la vez):
@@ -50,7 +50,7 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (130 pruebas)
+tests/                  una suite por módulo (143 pruebas)
 scripts/measure_library.py  mide las 4 estrategias en pares fijos de la biblioteca (JSON antes/después)
 .github/workflows/ci.yml    CI: flake8 y pytest en Ubuntu con torch CPU (la GUI se salta sin pantalla)
 MASTER_PROMPT.md        especificación original del proyecto
@@ -64,8 +64,9 @@ pip install -r requirements-dev.txt
 pip install -r requirements-intel.txt   # opcional: OpenVINO para GPU Intel
 python -m src.main scan <carpeta> [--device openvino-gpu]
 python -m src.main build-mix salida.wav [--transition-bars 16]
+python -m src.main upgrade-analysis   # actualiza pistas con un análisis anterior
 python -m src.main gui
-python -m pytest          # 130 pruebas, ~1 min
+python -m pytest          # 143 pruebas, ~1 min
 python -m flake8 src tests scripts
 python -m scripts.measure_library data/medicion.json [--compare data/antes.json]
 ```
@@ -75,6 +76,8 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 ## Convenciones y decisiones
 
 - Las pistas se identifican por SHA-256 del archivo; los stems se cachean por ese hash.
+- `ANALYSIS_VERSION` (en `config.py`, ahora 2) se guarda en cada pista. `scan` y `upgrade-analysis` actualizan las antiguas con `upgrade_track`, que conserva BPM, rejilla de beats, energía y tonalidad (pueden venir de `set-bpm`) y recalcula compases, intro/outro y frases. La versión entra en la clave de la caché de entrenamiento y en la validación de la red.
+- Inicio de compás (`estimate_downbeat_phase`): de los 4 desfases posibles gana el de más ataques de bombo (<150 Hz) y cambios de armonía en sus beats; si el desfase 0 queda a menos de `DOWNBEAT_MIN_MARGIN` del mejor, se mantiene el 0. Limitaciones: asume compás de 4 beats sin beats perdidos y no detecta trap a doble tempo (compás de 8 beats). Rekordbox (`Battito=1`) y Serato se anclan en `first_downbeat_sec`.
 - Si un archivo cambia de contenido en la misma ruta, su fila conserva el id, adopta el hash nuevo y pierde el registro de stems para volver a separarse (`DatabaseManager._reconcile_changed_path`).
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
