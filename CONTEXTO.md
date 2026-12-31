@@ -103,11 +103,15 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 
 ## Estado
 
-- Versión `1.0.1.0` (archivo `VERSION`, que también lee `src/__init__.py`). La etiqueta `v1.0.0` es anterior a la regla de cuatro números.
+- Versión `1.0.2.0` (archivo `VERSION`, que también lee `src/__init__.py`). La etiqueta `v1.0.0` es anterior a la regla de cuatro números.
 - 1.0.1.0: re-etiquetar archivos sin error, limitador con anticipación, secuenciador rápido, `clean` seguro, GUI y reproductor sin tocar Tk ni el disco desde hilos o el callback, error claro sin time-stretch, numeración de Serato según el set, parámetros de la red con validación propia y validación sin las canciones de cada par.
+- 1.0.2.0: CI en GitHub Actions y OpenVINO opcional; inicio de compás estimado (análisis v2, `upgrade-analysis`) y refine de beatmatch con saltos de beat entero; tonalidad con `edma` por tramos sobre HPSS (análisis v3) y `set-key`; métricas v3 (`edge_jump_db`, `level_dip_db`) y nivel del cruce estable (fades de potencia constante, ducking relativo y compensación de hasta +3 dB).
+- Medición de 30 pares (métricas v3, antes y después del nivel): bajón medio dentro del cruce 3,64 → 0,66 dB, puntuación de las reglas 0,278 → 0,375 y de la mejor estrategia 0,371 → 0,439. Las métricas v3 invalidan la validación de la red: hay que volver a ejecutar `train-brain`.
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos:
   - Los tests de GUI (`test_gui_app.py`) fallan de forma intermitente en Windows (~1 de cada 15 ejecuciones con 3 tests; más con más tests): Tcl a veces no lee `init.tcl` al crear otra instancia de `Tk()` en el mismo proceso. Ya pasaba antes de 1.0.1.0; repetir la ejecución. Conviene no añadir más tests que creen ventanas `Tk()` nuevas.
-  - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
+  - El salto de volumen de `stem_swap` venía de los fades lineales y del ducking; resuelto en 1.0.2.0. Los saltos que quedan en los bordes dependen del contenido de la ventana (un break de A o de B).
+  - En la medición, Sia - Cheap Thrills (90 BPM) → Meghan Trainor - All About That Bass (134 BPM) se mezcla en largo con 225 ms de desfase de baterías: la proporción 3:2 no se trata como incompatible. Queda por investigar.
+  - La alineación de compases (análisis v2) solo se ha medido con métricas; falta comprobarla escuchando.
 - Medición real (2026-12-31, 107 pares, 35 canciones, métricas v2): con pares al azar la red ganaba (0,476 frente a 0,456); sin las canciones de cada par pierde (0,450 frente a 0,456) y no queda validada. Los parámetros de la red mejoran `bass_swap` (+0,064) pero en las elecciones de la red solo ganan por 0,005: no se usan. El `dj_brain.json` antiguo no tiene `weights_sha256`, así que ya no cuenta como validado.
 - Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.
