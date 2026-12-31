@@ -11,6 +11,7 @@ from src.config import (
     BEATS_PER_BAR,
     DEFAULT_TRANSITION_BARS,
     DRUM_ROLL_CUT_BARS,
+    MASTER_CEILING_DB,
 )
 from src.db import TrackMetadata
 from src.dsp import (
@@ -24,6 +25,12 @@ from src.dsp import (
     is_beatmatchable,
 )
 from src.sequencer import TransitionEdge
+
+STEM_NAMES = ("vocals", "drums", "bass", "other")
+# Subida máxima con la que `ride_crossfade_level` compensa el bajón del render.
+MAX_LEVEL_RIDE_DB: float = 3.0
+# Por debajo de este nivel (dBFS de RMS) no se compensa: es silencio o cola.
+RIDE_SILENCE_DB: float = -60.0
 
 
 class TransitionStrategy(str, Enum):
@@ -181,6 +188,14 @@ def _render_drum_roll_cut(
     return np.concatenate([build, drop_b], axis=1)
 
 
+def _late_fade_in(length: int, start_ratio: float) -> np.ndarray:
+    """Silencio hasta `start_ratio` de la ventana y luego subida de potencia constante."""
+    env = np.zeros(length, dtype=np.float32)
+    start = min(length, max(0, int(length * start_ratio)))
+    env[start:] = _equal_power_fades(length - start)[1]
+    return env
+
+
 def render_transition_window(
     stems_a: dict[str, np.ndarray],
     stems_b: dict[str, np.ndarray],
@@ -202,6 +217,92 @@ def render_transition_window(
     if strategy == TransitionStrategy.DRUM_ROLL_CUT:
         return _render_drum_roll_cut(stems_a, stems_b, sample_rate, bar_samples, bpm_a)
 
+    mixed = _render_long_strategy(
+        stems_a,
+        stems_b,
+        sample_rate,
+        strategy,
+        bar_samples,
+        harmonic_compatible=harmonic_compatible,
+        bpm_a=bpm_a,
+        swap_point_ratio=swap_point_ratio,
+        ducking_depth=ducking_depth,
+        filter_intensity=filter_intensity,
+        transition_bars=transition_bars,
+    )
+    n = mixed.shape[1]
+    solo_a = sum(stems_a[k][:, :n] for k in STEM_NAMES)
+    solo_b = sum(stems_b[k][:, :n] for k in STEM_NAMES)
+    return mixed * ride_crossfade_level(mixed, solo_a, solo_b, bar_samples)
+
+
+def ride_crossfade_level(
+    mixed: np.ndarray,
+    solo_a: np.ndarray,
+    solo_b: np.ndarray,
+    bar_samples: int,
+    max_boost_db: float = MAX_LEVEL_RIDE_DB,
+) -> np.ndarray:
+    """Ganancia suave que devuelve el cruce al nivel de un crossfade ideal.
+
+    Los filtros, los fades y el ducking de cada estrategia bajan el nivel en el
+    centro del cruce aunque A y B suenen igual de fuerte. Aquí se mide, en
+    ventanas de un compás que avanzan de beat en beat, cuánto queda por debajo de
+    `cos²·A + sin²·B` (A y B solos, sin procesar) y se sube como mucho
+    `max_boost_db`. Nunca se baja: un exceso (por ejemplo, dos bajos) lo marca la
+    métrica de graves y no se tapa aquí.
+
+    Tampoco sube lo que está por debajo de `RIDE_SILENCE_DB` (colas de reverb,
+    fugas de la separación), ni un compás cuyo pico pasaría del techo del
+    limitador, y la ganancia vuelve a 1 en los dos extremos para empalmar sin
+    escalón con los cuerpos de A y B.
+    """
+    mixed = np.atleast_2d(mixed)
+    n = mixed.shape[1]
+    win = max(1, int(bar_samples))
+    hop = max(1, win // BEATS_PER_BAR)
+    solo_a, solo_b = np.atleast_2d(solo_a), np.atleast_2d(solo_b)
+    if n < win or solo_a.shape[1] < n or solo_b.shape[1] < n:
+        return np.ones(n, dtype=np.float32)
+    max_gain = float(10.0 ** (max_boost_db / 20.0))
+    silence = float(10.0 ** (RIDE_SILENCE_DB / 10.0))
+    ceiling = float(10.0 ** (MASTER_CEILING_DB / 20.0))
+    starts = np.arange(0, n - win + 1, hop)
+
+    def power(audio: np.ndarray) -> np.ndarray:
+        sq = np.mean(np.asarray(audio[:, :n], dtype=np.float64) ** 2, axis=0)
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        return (csum[starts + win] - csum[starts]) / win
+
+    p_mix, p_a, p_b = power(mixed), power(solo_a), power(solo_b)
+    centers = starts + win / 2.0
+    theta = centers / n * (np.pi / 2.0)
+    ideal = np.cos(theta) ** 2 * p_a + np.sin(theta) ** 2 * p_b
+    gains = np.ones_like(ideal)
+    audible = (ideal > silence) & (p_mix > silence)
+    gains[audible] = np.sqrt(ideal[audible] / p_mix[audible])
+    peaks = np.array([float(np.max(np.abs(mixed[:, s:s + win]))) for s in starts])
+    headroom = np.where(peaks > 0.0, ceiling / np.maximum(peaks, 1e-12), max_gain)
+    gains = np.clip(np.minimum(gains, headroom), 1.0, max_gain)
+    xs = np.concatenate(([0.0], centers, [n - 1.0]))
+    ys = np.concatenate(([1.0], gains, [1.0]))
+    return np.interp(np.arange(n), xs, ys).astype(np.float32)
+
+
+def _render_long_strategy(
+    stems_a: dict[str, np.ndarray],
+    stems_b: dict[str, np.ndarray],
+    sample_rate: int,
+    strategy: TransitionStrategy,
+    bar_samples: int,
+    harmonic_compatible: bool,
+    bpm_a: float,
+    swap_point_ratio: float | None,
+    ducking_depth: float,
+    filter_intensity: float,
+    transition_bars: int,
+) -> np.ndarray:
+    """Render de las 4 estrategias largas, sin ajuste de nivel."""
     bars = max(1, int(transition_bars))
     window_len = max(16, bar_samples * bars)
     len_a = min(window_len, stems_a["drums"].shape[1])
@@ -209,8 +310,12 @@ def render_transition_window(
     mix_len = min(len_a, len_b)
     fade_out_eq, fade_in_eq = _equal_power_fades(mix_len)
     # El ducking se libera al final para que B termine al 100% (sin salto al cuerpo de B)
+    mix_a_full = sum(stems_a[k][:, :mix_len] for k in STEM_NAMES)
     duck_raw = compute_vocal_ducking_envelope(
-        stems_a["vocals"][:, :mix_len], sample_rate, depth=float(np.clip(ducking_depth, 0.2, 0.75))
+        stems_a["vocals"][:, :mix_len],
+        sample_rate,
+        depth=float(np.clip(ducking_depth, 0.2, 0.75)),
+        reference=mix_a_full,
     )
     duck_b_by_vox_a = 1.0 - (1.0 - duck_raw) * _linear_fade(mix_len, 1.0, 0.0)
     filt_scale = float(np.clip(filter_intensity, 0.35, 1.0))
@@ -230,8 +335,8 @@ def render_transition_window(
 
         drums_a = stems_a["drums"][:, :mix_len] * fade_out_eq
         bass_a = stems_a["bass"][:, :mix_len] * bass_mask_a
-        other_a = stems_a["other"][:, :mix_len] * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
-        vox_a = stems_a["vocals"][:, :mix_len] * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
+        other_a = stems_a["other"][:, :mix_len] * fade_out_eq * harm_mute_a
+        vox_a = stems_a["vocals"][:, :mix_len] * fade_out_eq * harm_mute_a
 
         drums_b = apply_progressive_highpass(
             stems_b["drums"][:, :mix_len],
@@ -241,11 +346,8 @@ def render_transition_window(
             num_slices=16,
         ) * fade_in_eq
         bass_b = stems_b["bass"][:, :mix_len] * bass_mask_b
-        other_b = stems_b["other"][:, :mix_len] * _linear_fade(mix_len, 0.0, 1.0) * duck_b_by_vox_a
-        vox_b_env = np.zeros(mix_len, dtype=np.float32)
-        vox_b_start = int(mix_len * 0.55)
-        vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
-        vox_b = stems_b["vocals"][:, :mix_len] * vox_b_env
+        other_b = stems_b["other"][:, :mix_len] * fade_in_eq * duck_b_by_vox_a
+        vox_b = stems_b["vocals"][:, :mix_len] * _late_fade_in(mix_len, 0.55)
         return drums_a + bass_a + other_a + vox_a + drums_b + bass_b + other_b + vox_b
 
     if strategy == TransitionStrategy.FILTER_SWEEP:
@@ -282,7 +384,7 @@ def render_transition_window(
         vox_a_dry = stems_a["vocals"][:, :mix_len]
         vox_a_wet = _echo_wet(vox_a_dry, sample_rate, bpm_a)
         vox_a_env = np.ones(mix_len, dtype=np.float32)
-        vox_a_env[mid:] = _linear_fade(mix_len - mid, 1.0, 0.0)
+        vox_a_env[mid:] = _equal_power_fades(mix_len - mid)[0]
         vocals_a = (
             vox_a_dry * vox_a_env
             + vox_a_wet * _linear_fade(mix_len, 0.0, 0.45) * _linear_fade(mix_len, 1.0, 0.0)
@@ -295,7 +397,7 @@ def render_transition_window(
             start_cutoff_hz=15000.0,
             end_cutoff_hz=350.0,
             num_slices=16,
-        ) * _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
+        ) * fade_out_eq * harm_mute_a
         bass_mask_a = _smooth_step_mask(mix_len, mid, ramp_samples=2048)
         bass_a = stems_a["bass"][:, :mix_len] * bass_mask_a
 
@@ -308,15 +410,8 @@ def render_transition_window(
         ) * fade_in_eq
 
         bass_b = stems_b["bass"][:, :mix_len] * (1.0 - bass_mask_a)
-        other_b = (
-            stems_b["other"][:, :mix_len]
-            * _linear_fade(mix_len, 0.0, 1.0)
-            * duck_b_by_vox_a
-        )
-        vox_b_env = np.zeros(mix_len, dtype=np.float32)
-        vox_b_start = int(mix_len * 0.65)
-        vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
-        vocals_b = stems_b["vocals"][:, :mix_len] * vox_b_env * duck_b_by_vox_a
+        other_b = stems_b["other"][:, :mix_len] * fade_in_eq * duck_b_by_vox_a
+        vocals_b = stems_b["vocals"][:, :mix_len] * _late_fade_in(mix_len, 0.65) * duck_b_by_vox_a
 
         return vocals_a + drums_a + bass_a + other_a + drums_b + bass_b + other_b + vocals_b
 
@@ -364,9 +459,8 @@ def render_transition_window(
         num_slices=16,
     )
 
-    vox_a_fade = _linear_fade(mix_len, 1.0, 0.0) * harm_mute_a
-    vox_b_env = np.zeros(mix_len, dtype=np.float32)
-    vox_b_env[vox_b_start:] = _linear_fade(mix_len - vox_b_start, 0.0, 1.0)
+    vox_a_fade = fade_out_eq * harm_mute_a
+    vox_b_env = _late_fade_in(mix_len, vox_b_start / max(1, mix_len))
 
     mix_a = (
         drums_a_filt * fade_out_eq

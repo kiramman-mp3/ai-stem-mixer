@@ -43,7 +43,7 @@ src/mixer.py            StemMixer: render en streaming, preview, evaluate_strate
 src/transitions.py      reglas de estrategia y render de las 5 transiciones
 src/cues.py             puntos de entrada/salida y refine_beatmatch
 src/dsp.py              time-stretch, filtros progresivos, fades, eco, limitador
-src/quality.py          métricas (pico, salto de volumen, graves, desfase)
+src/quality.py          métricas v3 (pico, salto en bordes, bajón, graves, desfase)
 src/dj_brain.py         DeepDJTransitionNet, preentreno sintético, predicción
 src/brain_training.py   entrenamiento con pares reales y validación sin las canciones de cada par
 src/rekordbox.py        export a Rekordbox XML
@@ -51,7 +51,7 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (157 pruebas)
+tests/                  una suite por módulo (168 pruebas)
 scripts/measure_library.py  mide las 4 estrategias en pares fijos de la biblioteca (JSON antes/después)
 scripts/fetch_giantsteps.py descarga GiantSteps+ (CC BY-SA 4.0) en data/giantsteps/
 scripts/evaluate_keys.py    compara métodos de tonalidad (MIREX) con GiantSteps o un CSV
@@ -70,7 +70,7 @@ python -m src.main build-mix salida.wav [--transition-bars 16]
 python -m src.main upgrade-analysis   # actualiza pistas con un análisis anterior
 python -m src.main set-key "<pista>" "B minor"   # tonalidad manual; --auto la devuelve al análisis
 python -m src.main gui
-python -m pytest          # 157 pruebas, ~1 min
+python -m pytest          # 168 pruebas, ~1 min
 python -m flake8 src tests scripts
 python -m scripts.measure_library data/medicion.json [--compare data/antes.json]
 python -m scripts.fetch_giantsteps && python -m scripts.evaluate_keys --giantsteps data/giantsteps
@@ -91,6 +91,8 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Los parámetros de la red (punto de swap, ducking, filtro) solo se aplican si la red está validada, `brain_decides` está activo, la estrategia la eligió la red (no un override ni el respaldo de las reglas) y además `params_validated`: en `train-brain` cada par se renderiza también con esos parámetros y deben ganar a los de por defecto en la estrategia que elige la red, en al menos 10 pares. No se ajustan con pares reales (vienen del preentrenamiento), por eso esa comparación no necesita validación cruzada.
 - `dj_brain.json` guarda `weights_sha256`: el informe solo valida los pesos con que se hizo. Si otro proceso reentrena o cambian los pesos en memoria, la red deja de contar como validada.
 - Si no hay ningún motor de time-stretch que conserve el tono (`pedalboard` o `pyrubberband` + `rubberband`), el render falla con `TimeStretchUnavailableError` y un mensaje claro. No se remuestrea, porque eso cambia el tono.
+- Nivel del cruce: voces y `other` se funden con curvas de potencia constante (cos/sin), el ducking de B por la voz de A se normaliza con el pico de toda la mezcla de A (una voz floja apenas atenúa) y `transitions.ride_crossfade_level` sube como mucho `MAX_LEVEL_RIDE_DB` (3 dB) los compases que quedan por debajo de `cos²·A + sin²·B` (A y B solos). Nunca baja el nivel, para no tapar un choque de bajos. No sube lo que está por debajo de −60 dBFS (colas, fugas de Demucs) ni un compás cuyo pico pasaría del techo del limitador, y vuelve a ganancia 1 en los extremos para empalmar con los cuerpos. `level_dip_db` usa el mismo ideal, así que tras la compensación solo avisa de bajones de más de 3 dB que no se pudieron corregir. Con stems de ruido de igual nivel, cada compás queda a ±0,1 dB (antes, hasta −4 dB en el centro).
+- Métricas v3 (`QUALITY_METRICS_VERSION` = 3): `edge_jump_db` y `level_dip_db` sustituyen a `loudness_jump_db`, que mezclaba el render con el contenido (un break en la ventana); queda como `mean_level_diff_db`, informativa.
 - Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
 - `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
 - Secuenciador: 2-opt con la matriz completa de mejoras en numpy (sumas prefijas en ambos sentidos, porque el coste no es simétrico). ~0,3 s con 100 pistas y ~20 s con 300; la GUI lo calcula en su hilo principal, válido mientras la biblioteca no pase de unas 200 pistas.

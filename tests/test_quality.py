@@ -72,12 +72,13 @@ class TestQuality(unittest.TestCase):
         self.assertTrue(q.ok, q.warnings)
         self.assertEqual(q.beat_offset_ms, 0.0)
 
-    def test_double_bass_and_loudness_jump_are_flagged(self) -> None:
+    def test_double_bass_and_edge_jump_are_flagged(self) -> None:
         body = _tone(2.0, 60.0, 0.15)
         clash = body * 2.0  # dos bajos sumados: +6 dB de graves y de volumen
         q = measure_transition(clash, body, body, SR)
         self.assertGreater(q.bass_excess_db, 5.0)
-        self.assertGreater(q.loudness_jump_db, 5.0)
+        self.assertGreater(q.edge_jump_db, 5.0)
+        self.assertGreater(q.mean_level_diff_db, 5.0)
         self.assertFalse(q.ok)
         self.assertTrue(any("bajos" in w for w in q.warnings))
 
@@ -95,6 +96,40 @@ class TestQuality(unittest.TestCase):
         self.assertGreater(clean.score, 0.9)
         self.assertLess(clash.score, 0.3)
         self.assertEqual(clean.as_dict()["score"], clean.score)
+
+    def test_edge_jump_ignores_quiet_middle(self) -> None:
+        """Un break en el centro sube la diferencia media pero no el salto en los bordes."""
+        bar = SR
+        body = _tone(4.0, 440.0, 0.2)
+        trans = body.copy()
+        trans[:, bar:3 * bar] *= 0.1
+        q = measure_transition(trans, body, body, SR, bar_samples=bar)
+        self.assertLess(q.edge_jump_db, 0.5)
+        self.assertGreater(q.mean_level_diff_db, 2.0)
+        self.assertFalse(any("borde" in w for w in q.warnings))
+
+    def test_edge_jump_ignores_silent_neighbour(self) -> None:
+        body = _tone(2.0, 440.0, 0.2)
+        silence = np.zeros_like(body)
+        q = measure_transition(body, silence, body, SR, bar_samples=SR)
+        self.assertLess(q.edge_jump_db, 0.5)
+
+    def test_level_dip_compares_with_ideal_crossfade(self) -> None:
+        bar = SR // 2
+        rng = np.random.default_rng(1)
+        a = rng.normal(0.0, 0.1, (2, 8 * bar)).astype(np.float32)
+        b = rng.normal(0.0, 0.1, (2, 8 * bar)).astype(np.float32)
+        theta = np.linspace(0.0, np.pi / 2, a.shape[1], dtype=np.float32)
+        good = a * np.cos(theta) + b * np.sin(theta)
+        linear = np.linspace(1.0, 0.0, a.shape[1], dtype=np.float32)
+        bad = a * linear + b * (1.0 - linear)
+        q_good = measure_transition(good, a, b, SR, solo_a=a, solo_b=b, bar_samples=bar)
+        q_bad = measure_transition(bad, a, b, SR, solo_a=a, solo_b=b, bar_samples=bar)
+        self.assertLess(q_good.level_dip_db, 0.5)
+        self.assertGreater(q_bad.level_dip_db, 2.0)
+        self.assertGreater(q_good.score, q_bad.score)
+        silent = measure_transition(good, a, b, SR, bar_samples=bar)
+        self.assertEqual(silent.level_dip_db, 0.0)
 
 
 if __name__ == "__main__":

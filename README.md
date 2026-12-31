@@ -35,7 +35,7 @@ Unir canciones con un simple fundido provoca choques de graves, voces encima de 
 3. Separa cada canción en 4 stems (`vocals`, `drums`, `bass`, `other`) con `htdemucs`, en `CUDA`, `MPS`, GPU Intel con OpenVINO o `CPU`, y los guarda en `data/stems_cache/`.
 4. Ordena la sesión con un grafo ponderado (vecino más cercano multi-inicio y mejora `2-opt`) que premia la compatibilidad Camelot, la continuidad de BPM y una curva de energía suave.
 5. Renderiza la sesión en streaming (solo 2 canciones en memoria) con una de cinco estrategias por transición, beatmatching medido sobre los bombos, *time-stretch* Rubber Band y limitador maestro con anticipación (techo de −1 dBFS).
-6. Mide cada transición (pico, limitador, salto de volumen, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
+6. Mide cada transición (pico, limitador, saltos en los bordes, bajones dentro del cruce, graves acumulados y desfase de bombos) y avisa de las que no cumplen.
 7. Deja escuchar la sesión en la app, guardarla en `WAV`/`FLAC` o llevarla a Rekordbox (XML) o Serato (copias etiquetadas).
 
 ### ¿Para quién está pensado?
@@ -67,7 +67,7 @@ Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`
 * **Aceleración en GPU Intel con OpenVINO**: en equipos sin NVIDIA, `openvino-gpu` ejecuta la red de Demucs en la GPU integrada (Intel Arc) y deja el STFT en la CPU, porque OpenVINO no admite números complejos. En un Core Ultra 9 285H separa 40 s de audio en 2,4 s frente a 31,6 s en CPU, con stems equivalentes (43-56 dB de SNR frente a PyTorch). Se elige sola con `auto` si hay GPU Intel.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
 * **Beatmatching medido sobre el audio**: dentro de cada ventana de cruce se busca el factor de tempo (±0,8 %) y la fase (±medio beat) que alinean los bombos de A y B, y se estira con el motor R2 de Rubber Band, que respeta la temporización. Se usan los bombos y no todos los golpes porque hi-hats y cajas siguen patrones distintos en cada género (dembow, trap) y engañan a la correlación. Seis de ocho pares difíciles de la biblioteca de prueba quedan por debajo de 20 ms a 16 compases.
-* **Cinco estrategias de transición por stems**: unas reglas explícitas, iguales en la CLI y en la GUI, seleccionan y ejecutan `bass_swap`, `acapella_out`, `stem_swap`, `filter_sweep` o `drum_roll_cut`, aplicando *Hot Cues* en momentos destacados, filtros Butterworth continuos sin clics (`scipy.signal.sosfilt`), *ducking* vocal reactivo y excepción armónica.
+* **Cinco estrategias de transición por stems**: unas reglas explícitas, iguales en la CLI y en la GUI, seleccionan y ejecutan `bass_swap`, `acapella_out`, `stem_swap`, `filter_sweep` o `drum_roll_cut`, aplicando *Hot Cues* en momentos destacados, filtros Butterworth continuos sin clics (`scipy.signal.sosfilt`), *ducking* vocal reactivo y excepción armónica. Los fundidos son de potencia constante y un ajuste de ganancia mantiene cada compás del cruce al nivel de un crossfade ideal entre A y B (como mucho +3 dB).
 * **Transiciones de longitud configurable**: 4, 8, 16 o 32 compases (`--transition-bars` o el selector de la GUI); por defecto 16, con el intercambio de bajo en el golpe del compás 17.
 * **Métricas objetivas de calidad**: cada transición se mide sobre el audio real y los avisos se muestran en la CLI, en la GUI y opcionalmente en un informe JSON (`--quality-report`).
 * **Calidad de estudio y bajo consumo de RAM**: calibra las ganancias de los stems contra el archivo original (`fit_stem_gains` cacheado en `SQLite`), reproduce el maestro original en los cuerpos y escribe el archivo final en streaming procesando solo 2 pistas simultáneamente.
@@ -183,6 +183,7 @@ ai-stem-mixer/
     ├── test_brain_training.py # Entrenamiento con datos reales y su validación
     ├── test_db.py           # Persistencia SQLite y caché de ganancias
     ├── test_dj_brain.py     # Arquitectura, gradientes y verificación de la red
+    ├── test_dsp_ducking.py  # Ducking de B relativo a la mezcla de A
     ├── test_gui.py          # Helpers de GUI, timeline y VU reales
     ├── test_gui_app.py      # Humo de la ventana: páginas, ajustes y tutorial
     ├── test_gui_text.py     # Nombres sencillos de la interfaz
@@ -282,7 +283,7 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 157 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 168 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
 | `python -m scripts.fetch_giantsteps` | Descarga GiantSteps+ en `data/giantsteps/` (CC BY-SA 4.0, ~600 MB, no se versiona). |
 | `python -m scripts.evaluate_keys --giantsteps data/giantsteps` | Mide cada método de tonalidad; con `--csv ref.csv` (ruta, tonalidad) usa otra referencia. |
@@ -324,13 +325,15 @@ La interfaz usa nombres sencillos; la CLI y el código, los internos.
 
 ### Calidad de las transiciones (`src/quality.py`)
 
-Cada transición se mide sobre el audio antes del limitador y frente a los cuerpos de A y B que la rodean. Si supera un umbral, se emite un aviso.
+Cada transición se mide sobre el audio antes del limitador y frente a los cuerpos de A y B que la rodean. Si supera un umbral, se emite un aviso. Son las métricas v3 (`QUALITY_METRICS_VERSION`); las puntuaciones de versiones anteriores no son comparables.
 
 | Métrica | Qué mide | Aviso si |
 | :--- | :--- | :--- |
 | `peak_dbfs` | Pico de la transición antes del limitador. | `> 0 dBFS` |
 | `limited_ratio` | Fracción de tramas que pasan del techo del limitador (−1 dBFS) y tendrá que bajar. | `> 1%` |
-| `loudness_jump_db` | Mayor diferencia de RMS con los cuerpos de A y B. | `> 3 dB` |
+| `edge_jump_db` | Salto de nivel en los bordes: último compás de A frente al primero del cruce, y último del cruce frente al primero de B. | `> 3 dB` |
+| `level_dip_db` | Cuánto cae un compás del cruce bajo un crossfade ideal de potencia constante entre A y B solos en la misma ventana; aísla lo que resta el render (fades, filtros, ducking). | `> 3 dB` |
+| `mean_level_diff_db` | Mayor diferencia de RMS entre el cruce entero y los cuerpos de A y B. Depende sobre todo del contenido (un break en la ventana la sube), así que es informativa. | nunca |
 | `bass_excess_db` | Graves (`< 150 Hz`) de la transición frente a los cuerpos; un valor alto indica dos bajos a la vez. | `> 3 dB` |
 | `beat_offset_ms` | Desfase entre los bombos de A y B en el solape (correlación de ataques por debajo de 150 Hz). | `> 20 ms` |
 
