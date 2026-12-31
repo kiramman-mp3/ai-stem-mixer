@@ -25,7 +25,7 @@ from src.config import (
     SUPPORTED_AUDIO_EXTENSIONS,
 )
 from src.db import DatabaseManager, TrackMetadata
-from src.key_detection import estimate_key
+from src.key_detection import estimate_key, estimate_key_segments, segment_bounds
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +78,17 @@ def estimate_track_key(y: np.ndarray, sr: int, profile: str = KEY_PROFILE) -> tu
     """Tonalidad y código Camelot de una pista entera.
 
     Usa solo la parte armónica (separación HPSS) para que la batería no ensucie
-    el chroma, y compara el chroma medio con `profile`.
+    el chroma, y vota con `profile` en tramos de 15 s (como lo mide
+    `scripts/evaluate_keys.py`).
     """
     import librosa
 
+    hop = 512
     harmonic = librosa.effects.harmonic(y)
-    chroma = librosa.feature.chroma_cqt(y=harmonic, sr=sr)
-    return estimate_key(np.mean(chroma, axis=1), profile)
+    chroma = librosa.feature.chroma_cqt(y=harmonic, sr=sr, hop_length=hop)
+    bounds = segment_bounds(chroma.shape[1], sr / hop)
+    name, camelot, _confidence = estimate_key_segments(chroma, bounds, profile)
+    return name, camelot
 
 
 def normalize_bpm(bpm: float, min_bpm: float = MIN_BPM, max_bpm: float = MAX_BPM) -> float:

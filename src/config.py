@@ -13,11 +13,12 @@ SUPPORTED_AUDIO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".flac", ".wav"}
 ANALYSIS_SAMPLE_RATE: int = 22050
 # Sube cuando cambia el análisis guardado de cada pista; `scan` actualiza las
 # pistas con una versión anterior. 2: inicio de compás estimado (no el primer beat).
-# 3: tonalidad con el perfil `KEY_PROFILE` sobre la parte armónica (HPSS).
+# 3: tonalidad con el perfil `KEY_PROFILE` sobre la parte armónica (HPSS), por tramos.
 ANALYSIS_VERSION: int = 3
 # Perfil de tonalidad (ver `key_detection.PROFILES`). Elegido con
-# `scripts/evaluate_keys.py`: en GiantSteps+ (476 pistas) da 0,696 MIREX frente a
-# 0,640 de krumhansl sobre la mezcla, y en la referencia de la biblioteca acierta 8 de 9.
+# `scripts/evaluate_keys.py`: en GiantSteps+ (476 pistas), votando en tramos de 15 s
+# sobre la parte armónica, da 0,682 MIREX frente a 0,621 de krumhansl sobre la
+# mezcla entera, y en la referencia de la biblioteca acierta 8 de 9 (antes 7).
 KEY_PROFILE: str = "edma"
 MIN_BPM: float = 70.0
 MAX_BPM: float = 165.0
