@@ -209,8 +209,13 @@ class TestAnalyzerHelpers(unittest.TestCase):
             db = DatabaseManager(root / "lib.db")
             analyzer = AudioAnalyzer(db)
             first = analyzer.analyze_file(path)
+            db.upsert_track(dataclasses.replace(
+                first, key_musical="F# minor", camelot_code="11A", key_source="manual"
+            ))
             hinted = analyzer.analyze_file(path, force=True, bpm_hint=bpm)
             self.assertEqual(hinted.id, first.id)
+            # La tonalidad manual sobrevive al reanálisis con set-bpm.
+            self.assertEqual((hinted.key_musical, hinted.key_source), ("F# minor", "manual"))
             self.assertAlmostEqual(hinted.bpm, bpm, delta=1.0)
             self.assertEqual(len(db.list_tracks()), 1)
 

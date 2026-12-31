@@ -452,8 +452,8 @@ class AudioAnalyzer:
             raise FileNotFoundError(f"Archivo no encontrado: {path}")
 
         file_hash = compute_file_sha256(path)
+        existing = self.db.get_track_by_hash(file_hash)
         if not force:
-            existing = self.db.get_track_by_hash(file_hash)
             if existing is not None:
                 if existing.analysis_version < ANALYSIS_VERSION:
                     return self.upgrade_track(existing, path)
@@ -501,6 +501,14 @@ class AudioAnalyzer:
             analysis_version=ANALYSIS_VERSION,
             **structure,
         )
+        if existing is not None and existing.key_source == "manual":
+            # Una tonalidad puesta con `set-key` sobrevive a `set-bpm` y `scan --force`.
+            metadata = dataclasses.replace(
+                metadata,
+                key_musical=existing.key_musical,
+                camelot_code=existing.camelot_code,
+                key_source="manual",
+            )
         track_id = self.db.upsert_track(metadata)
         saved = self.db.get_track_by_hash(file_hash)
         if saved is not None:
