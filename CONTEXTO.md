@@ -75,6 +75,8 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
 - Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
+- Los parámetros de la red (punto de swap, ducking, filtro) solo se aplican si la red está validada, `brain_decides` está activo, la estrategia la eligió la red (no un override ni el respaldo de las reglas) y además `params_validated`: en `train-brain` cada par se renderiza también con esos parámetros y deben ganar a los de por defecto en la estrategia que elige la red, en al menos 10 pares. No se ajustan con pares reales (vienen del preentrenamiento), por eso esa comparación no necesita validación cruzada.
+- `dj_brain.json` guarda `weights_sha256`: el informe solo valida los pesos con que se hizo. Si otro proceso reentrena o cambian los pesos en memoria, la red deja de contar como validada.
 - Si no hay ningún motor de time-stretch que conserve el tono (`pedalboard` o `pyrubberband` + `rubberband`), el render falla con `TimeStretchUnavailableError` y un mensaje claro. No se remuestrea, porque eso cambia el tono.
 - Bus master: limitador de picos con anticipación de 5 ms y release de 30 dB/s (`dsp.limit_peaks`), techo `MASTER_CEILING_DB` = −1 dBFS. El release continúa entre segmentos y los micro-empalmes de 15 ms son lineales: una media ponderada no puede superar el techo.
 - `QUALITY_METRICS_VERSION` (en `quality.py`) entra en la clave de la caché de entrenamiento y en la validación de la red: si cambia una métrica, hay que volver a ejecutar `train-brain`.
@@ -89,7 +91,6 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
-  - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.
   - Los tests de GUI (`test_gui_app.py`) fallan de forma intermitente en Windows (~1 de cada 15 ejecuciones con 3 tests; más con más tests): Tcl a veces no lee `init.tcl` al crear otra instancia de `Tk()` en el mismo proceso. Ya pasaba antes de 1.0.1.0; repetir la ejecución. Conviene no añadir más tests que creen ventanas `Tk()` nuevas.
   - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
   - Textos desfasados: la ayuda de `--transition-bars` dice que `drum_roll_cut` dura 2 compases (son 4); `rekordbox.py` dice que no hay export a Serato.
