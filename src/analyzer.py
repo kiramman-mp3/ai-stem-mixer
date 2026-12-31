@@ -511,7 +511,7 @@ class AudioAnalyzer:
             existing = self.db.get_track_by_hash(file_hash)
             if existing is not None:
                 if existing.analysis_version < ANALYSIS_VERSION:
-                    return self.upgrade_track(existing)
+                    return self.upgrade_track(existing, path)
                 return existing
 
         try:
@@ -564,20 +564,28 @@ class AudioAnalyzer:
             return saved
         return TrackMetadata(**{**metadata.__dict__, "id": track_id})
 
-    def upgrade_track(self, track: TrackMetadata) -> TrackMetadata:
+    def upgrade_track(self, track: TrackMetadata, path: Path | None = None) -> TrackMetadata:
         """Actualiza el análisis de una pista indexada con una versión anterior.
 
         Conserva BPM, rejilla de beats, energía y tonalidad (pueden venir de
         `set-bpm`) y recalcula lo que depende del inicio de compás. El hash no
-        cambia, así que sus stems siguen valiendo.
+        cambia, así que sus stems siguen valiendo. `path` es la ruta donde está
+        ahora el archivo, si se movió desde que se indexó.
         """
-        path = Path(track.file_path)
+        path = Path(path).resolve() if path is not None else Path(track.file_path)
         if not path.is_file():
             raise FileNotFoundError(f"Archivo no encontrado: {path}")
         y, sr, duration_sec, _native_sr = self._load_audio(path)
+        if duration_sec <= 0.0 or len(y) == 0:
+            raise ValueError(f"El archivo de audio está vacío o corrupto: {path}")
         structure = analyze_structure(y, sr, duration_sec, track.beat_grid, track.bpm)
         updated = dataclasses.replace(
-            track, analysis_version=ANALYSIS_VERSION, analyzed_at="", **structure
+            track,
+            file_path=str(path),
+            file_name=path.name,
+            analysis_version=ANALYSIS_VERSION,
+            analyzed_at="",
+            **structure,
         )
         self.db.upsert_track(updated)
         return self.db.get_track_by_hash(track.file_hash) or updated
@@ -621,7 +629,7 @@ class AudioAnalyzer:
                 file_hash = compute_file_sha256(audio_path)
                 existing = None if force else self.db.get_track_by_hash(file_hash)
                 if existing is not None and existing.analysis_version < ANALYSIS_VERSION:
-                    self.upgrade_track(existing)
+                    self.upgrade_track(existing, audio_path)
                     upgraded += 1
                     if on_progress:
                         on_progress(audio_path, "upgraded")

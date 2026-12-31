@@ -289,6 +289,28 @@ class TestDownbeatPhase(unittest.TestCase):
             self.assertEqual(upgraded.first_downbeat_sec, grid[1])
             self.assertEqual(len(db.list_tracks()), 1)
 
+    def test_upgrade_follows_moved_file(self) -> None:
+        import soundfile as sf
+
+        sr = 22050
+        y, times = _bar_song(sr, phase=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            moved = root / "nueva" / "song.wav"
+            moved.parent.mkdir()
+            sf.write(str(moved), y, sr)
+            db = DatabaseManager(root / "lib.db")
+            grid = [round(float(t), 4) for t in times]
+            db.upsert_track(dataclasses.replace(
+                _track(root / "song.wav", compute_file_sha256(moved), version=1),
+                beat_grid=grid, downbeat_grid=grid[::4],
+            ))
+            summary = AudioAnalyzer(db).scan_directory(root / "nueva")
+            self.assertEqual(summary.upgraded, 1)
+            (track,) = db.list_tracks()
+            self.assertEqual(track.file_path, str(moved.resolve()))
+            self.assertEqual(track.analysis_version, ANALYSIS_VERSION)
+
 
 if __name__ == "__main__":
     unittest.main()
