@@ -5,7 +5,8 @@ resultado sin depender solo del oído. Todas se miden sobre el audio real:
 
 * `peak_dbfs`: pico de la transición antes del limitador. Por encima de 0 dBFS
   la señal habría recortado sin limitador.
-* `limited_ratio`: fracción de muestras que el limitador tuvo que comprimir.
+* `limited_ratio`: fracción de muestras por encima del techo del limitador
+  (−1 dBFS), que son las que obligan a bajar la ganancia.
 * `loudness_jump_db`: mayor diferencia de RMS entre la transición y los cuerpos
   de A (justo antes) y de B (justo después).
 * `bass_excess_db`: cuánto supera la energía de graves (<150 Hz) de la
@@ -29,7 +30,10 @@ MAX_LOUDNESS_JUMP_DB: float = 3.0
 MAX_BASS_EXCESS_DB: float = 3.0
 MAX_BEAT_OFFSET_MS: float = 20.0
 
-LIMITER_KNEE_LINEAR: float = float(10.0 ** (-1.0 / 20.0)) * 0.75
+LIMITER_CEILING_LINEAR: float = float(10.0 ** (-1.0 / 20.0))
+# Sube cuando cambia cómo se calcula alguna métrica: invalida las puntuaciones
+# guardadas en la caché de entrenamiento (`brain_training.pair_key`).
+QUALITY_METRICS_VERSION: int = 2
 BASS_CUTOFF_HZ: float = 150.0
 
 
@@ -178,7 +182,7 @@ def measure_transition(
     """Mide una transición (antes del limitador) frente a sus cuerpos vecinos."""
     peak = peak_dbfs(transition_audio)
     limited = (
-        float(np.mean(np.abs(transition_audio) > LIMITER_KNEE_LINEAR))
+        float(np.mean(np.abs(transition_audio) > LIMITER_CEILING_LINEAR))
         if transition_audio.size
         else 0.0
     )

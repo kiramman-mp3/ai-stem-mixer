@@ -31,6 +31,7 @@ from src.config import BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
 from src.mixer import StemMixer, is_beatmatchable
+from src.quality import QUALITY_METRICS_VERSION
 from src.sequencer import SequencedStep, evaluate_transition
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,8 @@ class RealTrainingReport:
 
 
 def pair_key(a: TrackMetadata, b: TrackMetadata, bars: int) -> str:
-    return f"{a.file_hash}:{b.file_hash}:{bars}"
+    """Clave de caché de un par; incluye la versión de las métricas de calidad."""
+    return f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
 
 
 def choose_pairs(
