@@ -71,6 +71,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 ## Convenciones y decisiones
 
 - Las pistas se identifican por SHA-256 del archivo; los stems se cachean por ese hash.
+- Si un archivo cambia de contenido en la misma ruta, su fila conserva el id, adopta el hash nuevo y pierde el registro de stems para volver a separarse (`DatabaseManager._reconcile_changed_path`).
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
 - Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
@@ -83,7 +84,6 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
-  - `db.upsert_track` falla con `IntegrityError` si un archivo cambia de contenido (por ejemplo, al editar etiquetas) y conserva su ruta.
   - Al volver a separar stems se conservan las `stem_gains` calculadas para los stems anteriores (`COALESCE` en `upsert_stems_cache`).
   - El secuenciador es O(n⁴): ~16 s con 100 pistas, y la GUI lo ejecuta en el hilo principal.
   - `soft_limit_master` es una curva de saturación por muestra a partir de −3,5 dBFS, no un limitador transparente.
