@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from src.brain_training import (
     RealSample,
     choose_pairs,
     collect_samples,
+    compare_params,
     cross_validate,
     train_on_real,
 )
@@ -105,6 +107,109 @@ class TestBrainTraining(unittest.TestCase):
 
             # Reentrenar con datos sintéticos invalida el informe real.
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
+            self.assertFalse(service.validated)
+
+    def test_collect_samples_measures_brain_params_and_remeasures_when_they_change(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, steps = _build_library(root, bpms=(120.0, 122.0))
+            mixer = StemMixer(db, transition_bars=4)
+            service = DJBrainService(weights_path=root / "brain.pt")
+            service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
+            pairs = [(steps[0].track, steps[1].track)]
+            cache = root / "dataset.npz"
+            sample = collect_samples(mixer, pairs, cache, brain=service)[0]
+            self.assertFalse(np.isnan(sample.params).any())
+            measured = ~np.isnan(sample.param_scores)
+            np.testing.assert_array_equal(measured, ~np.isnan(sample.scores))
+
+            with patch.object(StemMixer, "evaluate_strategies") as never:
+                collect_samples(mixer, pairs, cache, brain=service)
+            never.assert_not_called()  # mismos parámetros: sirve la caché
+
+            # Otra red predice otros parámetros: hay que volver a medir.
+            service.train_curriculum(epochs=1, num_samples=64, batch_size=32, seed=7)
+            fresh = collect_samples(mixer, pairs, cache, brain=service)[0]
+            self.assertFalse(np.allclose(fresh.params, sample.params, atol=2e-3))
+
+    def test_params_are_used_only_when_they_beat_the_defaults(self) -> None:
+        rng = np.random.default_rng(2)
+        with tempfile.TemporaryDirectory() as tmp:
+            service = DJBrainService(weights_path=Path(tmp) / "brain.pt")
+            service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
+
+            def with_params(sample: RealSample, delta: float) -> RealSample:
+                from src.brain_training import _predicted_params
+
+                params = _predicted_params(service, sample)
+                assert params is not None
+                return dataclasses.replace(
+                    sample, params=params, param_scores=sample.scores + delta
+                )
+
+            base = [_sample(i, "bass_swap", "bass_swap", rng) for i in range(12)]
+            better = [with_params(x, 0.05) for x in base]
+            bass = np.full(12, STRATEGY_TO_IDX["bass_swap"])
+            pairs, net, default = compare_params(service, better, bass)
+            self.assertEqual(pairs, 12)
+            assert net is not None and default is not None
+            self.assertAlmostEqual(net - default, 0.05, places=4)
+            # filter_sweep no usa parámetros: no cuenta para la comparación.
+            sweep = np.full(12, STRATEGY_TO_IDX["filter_sweep"])
+            self.assertEqual(compare_params(service, better, sweep)[0], 0)
+            report = train_on_real(service, better, folds=3)
+            self.assertTrue(report.params_validated)
+            self.assertTrue(service.params_validated)
+            self.assertIn("solo con la red validada", report.summary)  # la red no ganó
+
+            # Gana a los de por defecto, pero la red no está validada: no se usan.
+            mixer = StemMixer(None, brain=service, brain_decides=True)  # type: ignore[arg-type]
+            self.assertFalse(mixer.brain_params)
+            meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
+            service.metadata_path.write_text(
+                json.dumps(dict(meta, validated=True)), encoding="utf-8"
+            )
+            mixer = StemMixer(None, brain=service, brain_decides=True)  # type: ignore[arg-type]
+            self.assertTrue(mixer.brain_params)
+            off = StemMixer(None, brain=service, brain_decides=False)  # type: ignore[arg-type]
+            self.assertFalse(off.brain_params)
+
+            worse = [with_params(x, -0.05) for x in base]
+            self.assertFalse(train_on_real(service, worse, folds=3).params_validated)
+            unmeasured = train_on_real(service, base, folds=3)
+            self.assertEqual(unmeasured.params_pairs, 0)
+            self.assertFalse(unmeasured.params_validated)
+            self.assertIn("sin medir", unmeasured.summary)
+            meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
+            self.assertIsNone(meta["params_score"])  # NaN se guarda como null
+
+    def test_report_only_validates_the_weights_it_was_made_with(self) -> None:
+        rng = np.random.default_rng(3)
+        samples = [_sample(i, "bass_swap", "bass_swap", rng) for i in range(12)]
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "brain.pt"
+            service = DJBrainService(weights_path=weights)
+            service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
+            train_on_real(service, samples, folds=3)
+            meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
+            service.metadata_path.write_text(
+                json.dumps(dict(meta, validated=True)), encoding="utf-8"
+            )
+            self.assertTrue(service.validated)
+            self.assertTrue(DJBrainService(weights_path=weights).validated)  # recargada
+
+            # Otro proceso guarda otro informe (otros pesos): este ya no vale.
+            other = dict(meta, validated=True, weights_sha256="0" * 64)
+            service.metadata_path.write_text(json.dumps(other), encoding="utf-8")
+            self.assertFalse(service.validated)
+
+            # Pesos cambiados en memoria sin guardar: tampoco vale.
+            service.metadata_path.write_text(
+                json.dumps(dict(meta, validated=True)), encoding="utf-8"
+            )
+            service.begin_weights_change()
             self.assertFalse(service.validated)
 
 

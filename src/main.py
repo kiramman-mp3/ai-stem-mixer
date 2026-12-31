@@ -354,14 +354,16 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     print(f"[train-brain] Midiendo {len(pairs)} pares ({args.transition_bars} compases)...")
     mixer = StemMixer(db, transition_bars=args.transition_bars)
     cache = Path(args.db).resolve().parent / "brain_dataset.npz"
-    samples = collect_samples(mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"))
+    service = DJBrainService()
+    samples = collect_samples(
+        mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"), brain=service
+    )
     if len(samples) < args.folds:
         print(
             f"Error: solo se midieron {len(samples)} pares; hacen falta {args.folds}.",
             file=sys.stderr,
         )
         return 1
-    service = DJBrainService()
     report = train_on_real(service, samples, folds=args.folds, on_progress=print)
     print(f"[train-brain] {report.summary}")
     print(f"[train-brain] Pesos e informe en {service.weights_path} y {service.metadata_path}")

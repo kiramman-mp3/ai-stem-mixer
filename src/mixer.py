@@ -106,9 +106,11 @@ class TransitionDecision:
     strategy: TransitionStrategy
     stretch_rate: float
     transition_bars: int
-    # Estrategia que sugiere DeepDJTransitionNet (solo informativa; no altera el audio).
+    # Estrategia que sugiere DeepDJTransitionNet (decide solo si está validada).
     brain_suggestion: str | None = None
     quality: TransitionQuality | None = None
+    # Parámetros de la red usados en el render; None si se usaron los de por defecto.
+    brain_params: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +192,32 @@ class StrategyEvaluation:
     rule_strategy: TransitionStrategy
     qualities: dict[TransitionStrategy, TransitionQuality]
     brain_features: tuple[np.ndarray, np.ndarray, np.ndarray]
+    # Parámetros que predijo la red (swap, ducking, filtro) y la calidad de cada
+    # estrategia renderizada con ellos; vacíos si no se pasó una red entrenada.
+    brain_params: tuple[float, float, float] | None = None
+    brain_param_qualities: dict[TransitionStrategy, TransitionQuality] = field(
+        default_factory=dict
+    )
+
+
+# Estrategias cuyo render usa algún parámetro de la red (`filter_sweep` y el corte, ninguno).
+BRAIN_PARAM_STRATEGIES: frozenset[str] = frozenset({"bass_swap", "stem_swap", "acapella_out"})
+
+
+def brain_render_params(prediction: Any) -> tuple[float, float, float]:
+    """(punto de swap, profundidad de ducking, intensidad de filtro) de una predicción."""
+    return (
+        float(prediction.swap_point),
+        float(prediction.ducking_depth),
+        float(prediction.filter_intensity),
+    )
+
+
+def _render_kwargs(params: tuple[float, float, float] | None) -> dict[str, float]:
+    if params is None:
+        return {}
+    swap, duck, filt = params
+    return {"swap_point_ratio": swap, "ducking_depth": duck, "filter_intensity": filt}
 
 
 class StemMixer:
@@ -222,6 +250,11 @@ class StemMixer:
             logger.warning(
                 "La red no superó la validación con transiciones reales; deciden las reglas."
             )
+        # Los parámetros de la red tienen su propia validación (`params_validated`):
+        # que elija bien la estrategia no dice nada de cómo suenan sus parámetros.
+        self.brain_params = bool(
+            self.brain_decides and getattr(brain, "params_validated", False)
+        )
 
     @staticmethod
     def _load_stems_from_cache(record: StemCacheRecord) -> tuple[dict[str, np.ndarray], int]:
@@ -528,8 +561,12 @@ class StemMixer:
         body_b: np.ndarray,
         master_sr: int,
         bpm_a: float,
+        params: tuple[float, float, float] | None = None,
     ) -> tuple[np.ndarray, int, TransitionQuality]:
-        """Renderiza la ventana con `strategy` y mide su calidad frente a los cuerpos."""
+        """Renderiza la ventana con `strategy` y mide su calidad frente a los cuerpos.
+
+        `params` (swap, ducking, filtro) sustituye los valores por defecto del cruce.
+        """
         b_len = body_b.shape[1]
         transition_audio = render_transition_window(
             windows.win_a,
@@ -540,6 +577,7 @@ class StemMixer:
             harmonic_compatible=analysis.harmonic_ok,
             bpm_a=bpm_a,
             transition_bars=windows.trans_bars,
+            **_render_kwargs(params),
         )
         is_cut = strategy == TransitionStrategy.DRUM_ROLL_CUT
         extra_b = min(windows.b_src_samples, b_len - windows.b_entry) if is_cut else (
@@ -588,8 +626,19 @@ class StemMixer:
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis,
             is_cut=strategy == TransitionStrategy.DRUM_ROLL_CUT,
         )
+        # Solo si decidió la red: con una estrategia forzada, con el respaldo de las
+        # reglas o con una estrategia que no usa parámetros, no se aplican.
+        uses_params = (
+            self.brain_params
+            and prediction is not None
+            and strategy_override is None
+            and brain_choice == strategy.value
+            and strategy.value in BRAIN_PARAM_STRATEGIES
+        )
+        params = brain_render_params(prediction) if uses_params else None
         transition_audio, next_offset, quality = self._render_and_measure(
-            strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
+            strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm,
+            params=params,
         )
 
         # Rampa suave de tempo (2 compases) de `stretch_rate` -> `1.0` tras la transición
@@ -614,6 +663,7 @@ class StemMixer:
             transition_bars=windows.trans_bars,
             brain_suggestion=brain_choice,
             quality=quality,
+            brain_params=params,
         )
         return windows.outro_start_idx, transition_audio, ramp_audio, next_offset, decision
 
@@ -622,12 +672,14 @@ class StemMixer:
         step_a: SequencedStep,
         step_b: SequencedStep,
         strategies: tuple[TransitionStrategy, ...] = LONG_STRATEGIES,
+        brain: Any | None = None,
     ) -> StrategyEvaluation | None:
         """Renderiza el cruce A -> B con cada estrategia larga y mide cada resultado.
 
         Las ventanas (con su time-stretch) se preparan una sola vez y se comparten.
         Devuelve None si el tempo no se puede cuadrar, porque entonces solo cabe
-        `drum_roll_cut` y no hay nada que comparar.
+        `drum_roll_cut` y no hay nada que comparar. Con `brain` entrenada, cada
+        estrategia se mide también con los parámetros que predice la red.
         """
         stems_a, body_a, master_sr = self._load_calibrated_track(step_a)
         stems_b, body_b, _ = self._load_calibrated_track(step_b)
@@ -640,16 +692,31 @@ class StemMixer:
         windows = self._prepare_windows(
             step_a, step_b, stems_a, stems_b, master_sr, prev_offset, analysis, is_cut=False
         )
-        qualities = {
-            strategy: self._render_and_measure(
-                strategy, windows, analysis, body_a, body_b, master_sr, step_a.track.bpm
-            )[2]
-            for strategy in strategies
-        }
+
+        def measure(
+            params: tuple[float, float, float] | None,
+        ) -> dict[TransitionStrategy, TransitionQuality]:
+            return {
+                strategy: self._render_and_measure(
+                    strategy, windows, analysis, body_a, body_b, master_sr,
+                    step_a.track.bpm, params=params,
+                )[2]
+                for strategy in strategies
+            }
+
+        prediction = None
+        if brain is not None:
+            try:
+                prediction = brain.predict(*analysis.brain_features)
+            except Exception as exc:  # la red nunca debe romper una medición
+                logger.warning("DeepDJTransitionNet no pudo predecir parámetros: %s", exc)
+        params = None if prediction is None else brain_render_params(prediction)
         return StrategyEvaluation(
             rule_strategy=analysis.rule_strategy,
-            qualities=qualities,
+            qualities=measure(None),
             brain_features=analysis.brain_features,
+            brain_params=params,
+            brain_param_qualities={} if params is None else measure(params),
         )
 
     def render_mix(

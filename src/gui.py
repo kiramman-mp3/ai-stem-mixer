@@ -882,7 +882,9 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
             progress(f"Midiendo {len(pairs)} pares reales (puede tardar varios minutos)...")
             mixer = StemMixer(local_db, transition_bars=DEFAULT_TRANSITION_BARS)
             cache = Path(self.db.db_path).resolve().parent / "brain_dataset.npz"
-            samples = collect_samples(mixer, pairs, cache, on_progress=progress)
+            samples = collect_samples(
+                mixer, pairs, cache, on_progress=progress, brain=self._brain
+            )
             report = train_on_real(self._brain, samples, on_progress=progress)
             progress(report.summary)
             self._events.put(("brain_trained", None))
