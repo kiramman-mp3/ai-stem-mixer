@@ -1,0 +1,93 @@
+# Contexto del proyecto
+
+## Qué es
+
+AI Stem-Mixer es un DJ automático local: analiza una carpeta de música (MP3/FLAC/WAV), separa cada canción en voz, batería, bajo y resto con Demucs, ordena el set por tonalidad Camelot, BPM y energía, y renderiza un WAV/FLAC continuo con transiciones hechas a partir de los stems. Se usa por CLI o por una GUI Tkinter guiada. Es un proyecto personal y de portafolio.
+
+## Stack
+
+- Python 3.10+ (probado con 3.13 en Windows 11). Sin `pyproject`: dependencias en `requirements.txt` con versiones mínimas (`>=`).
+- Audio: `numpy`, `scipy`, `librosa`, `soundfile`, `pedalboard` (time-stretch R2, filtros, eco), `pyrubberband` (alternativa).
+- Separación: `demucs` (`htdemucs`, `htdemucs_ft`) sobre `torch`; `openvino` opcional para GPU Intel.
+- Red propia: `DeepDJTransitionNet` en PyTorch (~9,7 M parámetros).
+- Persistencia: SQLite (`data/library.db`) y stems WAV en `data/stems_cache/<sha256>/`.
+- GUI: Tkinter, `pillow`, `sounddevice`, `psutil`. Etiquetas Serato con `mutagen`.
+- Pruebas: `unittest`/`pytest` y `flake8`.
+
+## Arquitectura
+
+```
+scan:      archivo -> analyzer (BPM, rejilla, Camelot, intro/outro, frases) -> db.tracks
+           -> separator (Demucs, normalización conjunta) -> stems_cache + db.stems_cache
+build-mix: db -> sequencer (grafo de costes, vecino más cercano + 2-opt) -> plan
+           -> mixer.StemMixer (2 pistas en RAM a la vez):
+              cues (Hot Cue in/out, fase por bombos) -> transitions (regla o red) -> dsp
+              -> quality (métricas por transición) -> limitador -> WAV/FLAC
+exports:   db + plan -> rekordbox.py (XML) / serato.py (copias etiquetadas)
+train:     brain_training mide las 4 estrategias largas por par y ajusta solo la capa final
+```
+
+La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms.
+
+## Estructura
+
+```
+src/config.py           rutas y constantes (BPM, compases, modelos)
+src/db.py               esquema SQLite, migraciones por ALTER TABLE, upserts
+src/analyzer.py         ingesta, hash SHA-256, BPM refinado, Camelot, intro/outro
+src/separator.py        Demucs, elección de dispositivo, caché de stems
+src/openvino_demucs.py  red de HTDemucs en OpenVINO con STFT en CPU
+src/sequencer.py        costes Camelot/BPM/energía y orden del set
+src/mixer.py            StemMixer: render en streaming, preview, evaluate_strategies
+src/transitions.py      reglas de estrategia y render de las 5 transiciones
+src/cues.py             puntos de entrada/salida y refine_beatmatch
+src/dsp.py              time-stretch, filtros progresivos, fades, eco, limitador
+src/quality.py          métricas (pico, salto de volumen, graves, desfase)
+src/dj_brain.py         DeepDJTransitionNet, preentreno sintético, predicción
+src/brain_training.py   entrenamiento con pares reales y validación cruzada
+src/rekordbox.py        export a Rekordbox XML
+src/serato.py           copias con Serato Markers2/BeatGrid
+src/housekeeping.py     previsualizaciones temporales y comando clean
+src/main.py             CLI (argparse)
+src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
+tests/                  una suite por módulo (99 pruebas)
+MASTER_PROMPT.md        especificación original del proyecto
+roadmap.md              pendientes y resultados medidos
+```
+
+## Comandos
+
+```
+pip install -r requirements-dev.txt
+python -m src.main scan <carpeta> [--device openvino-gpu]
+python -m src.main build-mix salida.wav [--transition-bars 16]
+python -m src.main gui
+python -m pytest          # 99 pruebas, ~1 min
+python -m flake8 src tests
+```
+
+No hay build: es una aplicación de escritorio que se ejecuta con Python.
+
+## Convenciones y decisiones
+
+- Las pistas se identifican por SHA-256 del archivo; los stems se cachean por ese hash.
+- Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
+- Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.
+- Time-stretch con el motor R2 de Rubber Band (`high_quality=False`), porque R3 desplaza el contenido y desfasa las baterías.
+- La red solo decide si `train-brain` la valida contra las reglas en pares no vistos; si no, solo sugiere.
+- OpenVINO: la NPU se probó y se descartó (lenta e imprecisa).
+- Textos de código, comentarios y CLI en español.
+
+## Estado
+
+- Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
+- Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
+- Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
+  - `db.upsert_track` falla con `IntegrityError` si un archivo cambia de contenido (por ejemplo, al editar etiquetas) y conserva su ruta.
+  - Al volver a separar stems se conservan las `stem_gains` calculadas para los stems anteriores (`COALESCE` en `upsert_stems_cache`).
+  - El secuenciador es O(n⁴): ~16 s con 100 pistas, y la GUI lo ejecuta en el hilo principal.
+  - `soft_limit_master` es una curva de saturación por muestra a partir de −3,5 dBFS, no un limitador transparente.
+  - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.
+  - El entrenamiento de la red no bloquea la GUI (`_busy`) y comparte el modelo con los renders.
+  - Textos desfasados: la ayuda de `--transition-bars` dice que `drum_roll_cut` dura 2 compases (son 4); `rekordbox.py` dice que no hay export a Serato.
+- Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.
