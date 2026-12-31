@@ -539,6 +539,26 @@ class TestMixer(unittest.TestCase):
         self.assertAlmostEqual(new_rate, 120.0 / 120.5, delta=0.0006)
         self.assertLess(offset_after(new_entry, new_rate), 8.0)
 
+    def test_refine_beatmatch_fixes_one_beat_bar_error(self) -> None:
+        sr = 8000
+
+        def kicks_on_1_and_3(seconds: float, start_sec: float) -> np.ndarray:
+            out = np.zeros((2, int(sr * seconds)), dtype=np.float32)
+            t = start_sec
+            while t < seconds - 0.01:
+                out[:, int(t * sr):int(t * sr) + 40] = 0.8
+                t += 1.0  # 120 BPM: bombo cada dos beats
+            return out
+
+        drums_a = kicks_on_1_and_3(32.0, 0.0)
+        # La entrada estimada de B cae en el 2 del compás: sus bombos llegan medio
+        # segundo (un beat) más tarde, en los contratiempos de A.
+        drums_b = kicks_on_1_and_3(60.0, 10.5)
+        entry = sr * 10
+        new_entry, new_rate = refine_beatmatch(drums_a, drums_b, entry, 1.0, sr, 120.0)
+        self.assertAlmostEqual(new_entry / sr, 10.5, delta=0.01)
+        self.assertAlmostEqual(new_rate, 1.0, delta=0.001)
+
     def test_time_stretch_fails_clearly_instead_of_resampling(self) -> None:
         import builtins
         from unittest.mock import patch

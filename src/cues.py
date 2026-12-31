@@ -9,6 +9,12 @@ from src.dsp import stem_rms
 from src.quality import kick_envelope, onset_hop
 
 
+# Para aceptar un desfase de más de medio beat, su correlación debe superar a
+# la mejor dentro de ±medio beat por este factor (y por `FAR_LAG_MIN_GAIN`).
+FAR_LAG_RATIO: float = 1.5
+FAR_LAG_MIN_GAIN: float = 0.05
+
+
 def refine_beatmatch(
     drums_a: np.ndarray,
     drums_b: np.ndarray,
@@ -18,55 +24,75 @@ def refine_beatmatch(
     bpm_a: float,
     max_rate_dev: float = 0.008,
     rate_step: float = 0.0005,
+    max_shift_beats: int = 2,
 ) -> tuple[int, float]:
     """Ajusta tempo y fase de B escuchando las baterías, no solo los BPM guardados.
 
     `drums_a` es la batería de A en la ventana de cruce; `drums_b`, la batería
     completa de B sin estirar, y `b_entry`, la entrada estimada en B. Prueba
-    factores de tiempo en `rate ± max_rate_dev` y desfases de hasta medio beat,
-    y se queda con la pareja que maximiza la correlación de bombos en toda la
-    ventana. Así se corrige la deriva (un BPM con un 0,3 % de error desfasa
-    decenas de ms en 16 compases) y la fase a la vez.
+    factores de tiempo en `rate ± max_rate_dev` y desfases de hasta
+    `max_shift_beats` beats, y se queda con la pareja que maximiza la
+    correlación de bombos en toda la ventana. Así se corrige la deriva (un BPM
+    con un 0,3 % de error desfasa decenas de ms en 16 compases) y la fase a la vez.
+
+    Un desfase de más de medio beat solo se acepta si correlaciona claramente
+    mejor que el mejor dentro de ±medio beat: corrige un inicio de compás mal
+    estimado en una de las dos canciones (con bombo en el 1 y el 3, un beat de
+    error cruza los bombos con los contratiempos) sin saltar de beat por ruido.
 
     La búsqueda usa envolventes de ~1 ms reescaladas por interpolación, que tienen
     la misma temporización que el audio estirado y cuestan mucho menos que
     estirar con Rubber Band cada candidato. Devuelve `(b_entry, rate)`; si no hay
     ataques suficientes devuelve la entrada y el factor originales.
     """
+    from scipy.signal import correlate
+
     hop = onset_hop(sample_rate)
     env_a = kick_envelope(drums_a, sample_rate)
     n_a = env_a.size
     if n_a < 64 or not np.any(env_a):
         return b_entry, rate
 
-    half_beat = int(0.5 * 60.0 * sample_rate / max(bpm_a, 1.0) / hop)  # en tramas
+    beat = 60.0 * sample_rate / max(bpm_a, 1.0) / hop  # en tramas
+    half_beat = int(0.5 * beat)
+    max_lag = max(half_beat, int(max_shift_beats * beat))
     max_rate = rate * (1.0 + max_rate_dev)
-    pad = int(half_beat * max_rate) + 2
+    pad = int(max_lag * max_rate) + 2
     src_start = max(0, b_entry - pad * hop)
-    src_end = min(drums_b.shape[1], b_entry + int((n_a + half_beat) * max_rate * hop) + pad * hop)
+    src_end = min(drums_b.shape[1], b_entry + int((n_a + max_lag) * max_rate * hop) + pad * hop)
     env_b = kick_envelope(drums_b[:, src_start:src_end], sample_rate)
     if env_b.size < n_a // 2 or not np.any(env_b):
         return b_entry, rate
 
     base = (b_entry - src_start) / hop
     src_frames = np.arange(env_b.size, dtype=np.float64)
-    out_frames = np.arange(-half_beat, n_a + half_beat, dtype=np.float64)
+    out_frames = np.arange(-max_lag, n_a + max_lag, dtype=np.float64)
     env_a_c = env_a - env_a.mean()
     norm_a = float(np.linalg.norm(env_a_c)) or 1.0
+    lags = np.arange(-max_lag, max_lag + 1)
+    near = np.abs(lags) <= half_beat
 
-    best = (-np.inf, rate, 0)
+    best_near = (-np.inf, rate, 0)
+    best_far = (-np.inf, rate, 0)
     steps = int(round(max_rate_dev / rate_step))
     for k in range(-steps, steps + 1):
         cand = rate * (1.0 + k * rate_step)
         pos = base + out_frames * cand
         stretched = np.interp(pos, src_frames, env_b, left=0.0, right=0.0)
-        # scores[j] = correlación con un retardo de (j - half_beat) tramas
-        scores = np.correlate(stretched, env_a_c, mode="valid")
-        j = int(np.argmax(scores))
-        score = float(scores[j]) / norm_a
-        if score > best[0]:
-            best = (score, cand, j - half_beat)
+        # scores[j] = correlación con un retardo de lags[j] tramas
+        scores = correlate(stretched, env_a_c, mode="valid", method="fft") / norm_a
+        j = int(np.argmax(np.where(near, scores, -np.inf)))
+        if scores[j] > best_near[0]:
+            best_near = (float(scores[j]), cand, int(lags[j]))
+        if not near.all():
+            j = int(np.argmax(np.where(near, -np.inf, scores)))
+            if scores[j] > best_far[0]:
+                best_far = (float(scores[j]), cand, int(lags[j]))
 
+    best = best_near
+    threshold = max(best_near[0], 0.0) * FAR_LAG_RATIO + FAR_LAG_MIN_GAIN
+    if best_far[0] > threshold:
+        best = best_far
     _score, best_rate, lag = best
     new_entry = b_entry + int(round(lag * hop * best_rate))
     return max(0, new_entry), round(float(best_rate), 6)
