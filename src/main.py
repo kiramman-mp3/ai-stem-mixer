@@ -246,8 +246,19 @@ def handle_build_mix(args: argparse.Namespace, db: DatabaseManager) -> int:
         )
         return 1
 
+    start_id = args.start_track_id
+    if start_id is not None and all(t.id != start_id for t in ready_tracks):
+        known = any(t.id == start_id for t in tracks)
+        reason = (
+            "aún no tiene stems separados; ejecuta `scan` sin --skip-stems"
+            if known
+            else "no existe; mira los ID con `status`"
+        )
+        print(f"Error: la pista inicial con ID {start_id} {reason}.", file=sys.stderr)
+        return 1
+
     sequencer = PlaylistSequencer()
-    plan = sequencer.sequence(ready_tracks, start_track_id=args.start_track_id)
+    plan = sequencer.sequence(ready_tracks, start_track_id=start_id)
 
     print(f"[build-mix] Secuencia calculada ({len(plan)} pistas):")
     for step in plan:
