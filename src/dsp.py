@@ -246,18 +246,32 @@ def compute_vocal_ducking_envelope(
     vocals_audio: np.ndarray,
     sample_rate: int,
     depth: float = 0.58,
+    reference: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Genera una envolvente [1.0 - depth, 1.0] que atenúa B cuando canta A."""
+    """Genera una envolvente [1.0 - depth, 1.0] que atenúa B cuando canta A.
+
+    Con `reference` (la mezcla completa de A en la ventana), la envolvente se
+    normaliza con el pico de esa mezcla y no con el de la voz: una voz floja
+    frente al resto de A apenas atenúa a B, y solo una voz que domina la mezcla
+    llega a la profundidad completa.
+    """
     stereo = _ensure_stereo(vocals_audio)
     length = stereo.shape[1]
     if length == 0:
         return np.empty(0, dtype=np.float32)
 
-    mono_abs = np.mean(np.abs(stereo), axis=0)
     win = max(1, int(0.08 * sample_rate))
     kernel = np.ones(win, dtype=np.float32) / float(win)
-    smooth_env = np.convolve(mono_abs, kernel, mode="same")
+
+    def smoothed(audio: np.ndarray) -> np.ndarray:
+        return np.convolve(np.mean(np.abs(audio), axis=0), kernel, mode="same")
+
+    smooth_env = smoothed(stereo)
     peak = float(np.max(smooth_env)) if smooth_env.size > 0 else 0.0
+    if reference is not None:
+        ref = _ensure_stereo(reference)[:, :length]
+        if ref.shape[1]:
+            peak = max(peak, float(np.max(smoothed(ref))))
     if peak <= 1e-6:
         return np.ones(length, dtype=np.float32)
 

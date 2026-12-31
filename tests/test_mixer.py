@@ -494,7 +494,8 @@ class TestMixer(unittest.TestCase):
             stems_a, stems_b, sr, TransitionStrategy.BASS_SWAP, bar, transition_bars=bars
         )
         # Durante los 16 compases suena solo el bajo de A; el de B entra en el compás 17.
-        np.testing.assert_allclose(out[:, : n - 2048], 1.0)
+        # (El ajuste de nivel sube un poco el final para compensar la rampa del swap.)
+        np.testing.assert_allclose(out[:, : n - 2048], 1.0, atol=0.05)
         self.assertLess(float(out[0, -1]), 0.0)
 
     def test_fit_transition_bars_shrinks_for_short_tracks(self) -> None:
@@ -648,3 +649,59 @@ class TestMixer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _band_noise(n: int, sr: int, seed: int, band: tuple[float, float]) -> np.ndarray:
+    """Ruido rosa estéreo limitado a `band`, normalizado a un RMS fijo."""
+    rng = np.random.default_rng(seed)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    freqs[0] = freqs[1]
+    spec = np.fft.rfft(rng.normal(size=(2, n)), axis=1) / np.sqrt(freqs)
+    spec *= (freqs >= band[0]) & (freqs <= band[1])
+    x = np.fft.irfft(spec, n=n, axis=1)
+    return (x / np.sqrt(np.mean(x ** 2)) * 0.05).astype(np.float32)
+
+
+class TestTransitionLevel(unittest.TestCase):
+    """Con A y B igual de fuertes, ningún compás del cruce debe hundirse ni saltar."""
+
+    SR = 22050
+    BARS = 16
+    BANDS = {"vocals": (200, 5000), "drums": (40, 15000), "bass": (35, 200), "other": (100, 10000)}
+
+    def _stems(self, seed: int, bar: int) -> dict[str, np.ndarray]:
+        n = bar * self.BARS
+        return {
+            k: _band_noise(n, self.SR, seed * 10 + i, band)
+            for i, (k, band) in enumerate(self.BANDS.items())
+        }
+
+    def test_every_bar_stays_within_1_5_db(self) -> None:
+        from src.quality import rms_db
+        from src.mixer import LONG_STRATEGIES
+        from src.transitions import render_transition_window
+
+        bar = self.SR * 2
+        stems_a, stems_b = self._stems(1, bar), self._stems(2, bar)
+        ref = rms_db(sum(stems_a.values()))
+        for strategy in LONG_STRATEGIES:
+            for harmonic in (True, False):
+                audio = render_transition_window(
+                    stems_a, stems_b, self.SR, strategy, bar,
+                    harmonic_compatible=harmonic, transition_bars=self.BARS,
+                )
+                levels = [rms_db(audio[:, i * bar:(i + 1) * bar]) - ref for i in range(self.BARS)]
+                with self.subTest(strategy=strategy.value, harmonic=harmonic):
+                    self.assertLess(max(abs(x) for x in levels), 1.5, levels)
+
+    def test_level_ride_only_boosts_and_is_capped(self) -> None:
+        from src.transitions import MAX_LEVEL_RIDE_DB, ride_crossfade_level
+
+        bar = 1000
+        rng = np.random.default_rng(3)
+        a = rng.normal(0.0, 0.1, (2, 8 * bar)).astype(np.float32)
+        loud = ride_crossfade_level(a * 2.0, a, a, bar)
+        np.testing.assert_allclose(loud, 1.0)
+        silent_dip = ride_crossfade_level(a * 0.01, a, a, bar)
+        self.assertAlmostEqual(float(silent_dip.max()), 10 ** (MAX_LEVEL_RIDE_DB / 20), places=4)
+        np.testing.assert_allclose(ride_crossfade_level(a[:, :10], a, a, bar), 1.0)
