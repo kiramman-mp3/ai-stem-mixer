@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
-from typing import Any
+from typing import Any, Callable
 
 from PIL import ImageTk
 
@@ -516,13 +516,19 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _new_mixer(self, db: DatabaseManager) -> StemMixer:
-        return StemMixer(
-            db,
-            brain=self._brain,
-            transition_bars=int(self.bars_var.get()),
-            brain_decides=bool(self.brain_decides_var.get()),
-        )
+    def _mixer_factory(self) -> Callable[[DatabaseManager], StemMixer]:
+        """Lee los ajustes en el hilo de Tk y devuelve cómo crear el mixer en un hilo.
+
+        Las variables de Tk no se pueden leer desde los hilos de trabajo.
+        """
+        bars = int(self.bars_var.get())
+        brain_decides = bool(self.brain_decides_var.get())
+        brain = self._brain
+
+        def build(db: DatabaseManager) -> StemMixer:
+            return StemMixer(db, brain=brain, transition_bars=bars, brain_decides=brain_decides)
+
+        return build
 
     def _on_preview_transition(self) -> None:
         if self._busy:
@@ -542,9 +548,11 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
         self._set_busy(True, "Preparando la transición…")
         out_wav = preview_path("transition_preview.wav")
 
+        new_mixer = self._mixer_factory()
+
         def worker() -> None:
             try:
-                mixer = self._new_mixer(DatabaseManager(self.db.db_path))
+                mixer = new_mixer(DatabaseManager(self.db.db_path))
                 res = mixer.render_transition_preview(
                     step_a, step_b, out_wav, strategy_override=override
                 )
@@ -571,9 +579,11 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
         overrides_copy = dict(self._strategy_overrides)
         total = len(plan_copy) - 1
 
+        new_mixer = self._mixer_factory()
+
         def worker() -> None:
             try:
-                mixer = self._new_mixer(DatabaseManager(self.db.db_path))
+                mixer = new_mixer(DatabaseManager(self.db.db_path))
                 done = {"n": 0}
 
                 def progress(msg: str) -> None:
@@ -599,6 +609,9 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
         self._render_and_start(preview_path("live_preview.wav"), play_after=True)
 
     def _on_export_mix(self) -> None:
+        if self._busy:
+            self._status("Espera a que termine la tarea en curso", ACCENT_WARN)
+            return
         target = filedialog.asksaveasfilename(
             defaultextension=".wav",
             filetypes=[("Audio WAV", "*.wav"), ("Audio FLAC (sin pérdida)", "*.flac")],
@@ -821,10 +834,14 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
 
     # ---------------------------------------------------------- monitor de IA
     def _run_verify_networks(self, report_cb: Any) -> None:
-        rep = verify_neural_networks(
-            weights_path=self._brain.weights_path,
-            demucs_model=self.model_name,
-        )
+        try:
+            rep = verify_neural_networks(
+                weights_path=self._brain.weights_path,
+                demucs_model=self.model_name,
+            )
+        except Exception as exc:
+            report_cb(f"No se pudo verificar las redes: {exc}")
+            return
         self._events.put(("log", f"[Verificación IA] {rep.summary}"))
         report_cb(rep.summary)
 
@@ -838,17 +855,22 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
             report_cb("Espera a que termine la tarea en curso para entrenar la red.")
             return
         self._set_busy(True, "Entrenando la red con tus transiciones…")
+        report_cb("Entrenando DeepDJTransitionNet con tus transiciones reales...")
         threading.Thread(target=self._train_brain_worker, args=(report_cb,), daemon=True).start()
 
     def _train_brain_worker(self, report_cb: Any) -> None:
-        """Mide transiciones reales de la biblioteca y ajusta la red (hilo de trabajo)."""
-        from src.brain_training import choose_pairs, collect_samples, train_on_real
+        """Mide transiciones reales de la biblioteca y ajusta la red (hilo de trabajo).
 
+        Cualquier fallo, incluido el de importar el módulo, encola `brain_failed`
+        para que la app no quede bloqueada.
+        """
         def progress(msg: str) -> None:
             self._events.put(("log", f"[DeepDJNet] {msg}"))
             report_cb(msg)
 
         try:
+            from src.brain_training import choose_pairs, collect_samples, train_on_real
+
             local_db = DatabaseManager(self.db.db_path)
             tracks = [
                 t
@@ -865,8 +887,8 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
             progress(report.summary)
             self._events.put(("brain_trained", None))
         except Exception as exc:
-            report_cb(f"Error entrenando DeepDJNet: {exc}")
             self._events.put(("brain_failed", str(exc)))
+            report_cb(f"Error entrenando DeepDJNet: {exc}")
 
     def _open_nn_monitor(self) -> None:
         if self._nn_window is not None and self._nn_window.winfo_exists():

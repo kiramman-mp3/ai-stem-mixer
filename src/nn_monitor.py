@@ -232,8 +232,7 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
     def _handle_train(self) -> None:
         if self._on_train is None:
             return
-        self.verify_var.set("Entrenando DeepDJTransitionNet (~9.7M parámetros)...")
-        # Se llama en el hilo de Tk: la app decide si puede entrenar y lanza su hilo.
+        # Se llama en el hilo de Tk: la app decide si puede entrenar, avisa y lanza su hilo.
         self._on_train(self._set_verify_msg)
 
     def _draw_architecture(self, state: dict[str, Any]) -> None:
