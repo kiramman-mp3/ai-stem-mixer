@@ -39,7 +39,7 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 
 **Resultado.** `build_drum_loop` (`src/transitions.py`) repite el primer compás de la batería de A y cierra con un redoble (dos negras y cuatro corcheas), con fundidos de 128 muestras en cada empalme. Melodía, voz y bajo de A se cortan en el primer beat con una cola de eco. Dos renders reales sin avisos de calidad.
 
-## 3. Entrenar `DeepDJTransitionNet` con datos reales — hecho y validado
+## 3. Entrenar `DeepDJTransitionNet` con datos reales — hecho, sin validar todavía
 
 **Por qué.** La red se entrena con ejemplos sintéticos etiquetados por las mismas reglas que eligen las transiciones, así que solo puede imitarlas y por eso es asesora.
 
@@ -51,7 +51,9 @@ Pendientes del proyecto, ordenados por impacto en el sonido. Cada punto dice por
 
 **Segundo intento.** Tras alinear la fase por bombos (punto 1) y corregir el BPM de una pista con `set-bpm`, se repitió con 107 pares: la red obtiene 0,504, las reglas 0,480 y el máximo posible 0,556. La red gana en pares que no vio, así que queda validada y `--brain-decides` (o la casilla de Ajustes) ya le deja elegir.
 
-**Queda.** La ventaja es pequeña (0,024) y está medida con una sola biblioteca. Conviene repetir el entrenamiento con otras bibliotecas y añadir valoraciones de oído además de las métricas.
+**Tercera medición (1.0.1.0).** Esa validación repartía los pares al azar, así que la red ya había oído las canciones de cada par de prueba en otros pares (A -> C en el entrenamiento, A -> B en la prueba). Ahora cada par se juzga con una red entrenada sin ningún par que contenga sus canciones. Con 107 pares y las métricas v2 (limitador con techo de −1 dBFS), la validación antigua aún daba ventaja a la red (0,476 frente a 0,456), pero la nueva no: 0,450 frente a 0,456, con un máximo posible de 0,513. La ventaja era memoria de las canciones, así que la red queda sin validar y deciden las reglas. Sus parámetros mejoran `bass_swap` (+0,064), pero en las estrategias que ella elegiría solo ganan por 0,005 y tampoco se usan.
+
+**Queda.** Con una sola biblioteca de 35 canciones la red no generaliza a canciones nuevas. Conviene repetir el entrenamiento con otras bibliotecas y añadir valoraciones de oído además de las métricas.
 
 ## 4. Otros
 
