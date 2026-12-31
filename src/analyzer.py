@@ -14,6 +14,7 @@ import numpy as np
 from src.config import (
     ANALYSIS_SAMPLE_RATE,
     ANALYSIS_VERSION,
+    KEY_PROFILE,
     BEATS_PER_BAR,
     DEFAULT_INTRO_BARS,
     DEFAULT_OUTRO_BARS,
@@ -24,52 +25,9 @@ from src.config import (
     SUPPORTED_AUDIO_EXTENSIONS,
 )
 from src.db import DatabaseManager, TrackMetadata
+from src.key_detection import estimate_key, estimate_key_segments, segment_bounds
 
 logger = logging.getLogger(__name__)
-
-# Perfiles tonales de Krumhansl-Schmuckler (C, C#, D, D#, E, F, F#, G, G#, A, A#, B)
-_MAJOR_PROFILE = np.array(
-    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
-    dtype=np.float64,
-)
-_MINOR_PROFILE = np.array(
-    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
-    dtype=np.float64,
-)
-
-_PITCH_CLASSES: tuple[str, ...] = (
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
-)
-
-_CAMELOT_MAJOR: dict[str, str] = {
-    "B": "1B",
-    "F#": "2B",
-    "C#": "3B",
-    "Ab": "4B",
-    "Eb": "5B",
-    "Bb": "6B",
-    "F": "7B",
-    "C": "8B",
-    "G": "9B",
-    "D": "10B",
-    "A": "11B",
-    "E": "12B",
-}
-
-_CAMELOT_MINOR: dict[str, str] = {
-    "Ab": "1A",
-    "Eb": "2A",
-    "Bb": "3A",
-    "F": "4A",
-    "C": "5A",
-    "G": "6A",
-    "D": "7A",
-    "A": "8A",
-    "E": "9A",
-    "B": "10A",
-    "F#": "11A",
-    "C#": "12A",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,34 +70,25 @@ def discover_audio_files(
 
 
 def estimate_key_from_chroma(chroma_mean: np.ndarray) -> tuple[str, str]:
-    """Estima la tonalidad musical y su código Camelot desde un vector chroma de 12 bins."""
-    chroma = np.asarray(chroma_mean, dtype=np.float64).reshape(12)
-    if np.allclose(chroma, 0.0):
-        return "C major", "8B"
+    """Tonalidad y código Camelot desde un vector chroma medio (perfil Krumhansl)."""
+    return estimate_key(chroma_mean, "krumhansl")
 
-    chroma_norm = (chroma - chroma.mean()) / (chroma.std() + 1e-12)
-    best_corr = -np.inf
-    best_key = "C major"
-    best_camelot = "8B"
 
-    for shift, pitch in enumerate(_PITCH_CLASSES):
-        rotated = np.roll(chroma_norm, -shift)
+def estimate_track_key(y: np.ndarray, sr: int, profile: str = KEY_PROFILE) -> tuple[str, str]:
+    """Tonalidad y código Camelot de una pista entera.
 
-        major_norm = (_MAJOR_PROFILE - _MAJOR_PROFILE.mean()) / _MAJOR_PROFILE.std()
-        major_corr = float(np.dot(rotated, major_norm) / 12.0)
-        if major_corr > best_corr:
-            best_corr = major_corr
-            best_key = f"{pitch} major"
-            best_camelot = _CAMELOT_MAJOR[pitch]
+    Usa solo la parte armónica (separación HPSS) para que la batería no ensucie
+    el chroma, y vota con `profile` en tramos de 15 s (como lo mide
+    `scripts/evaluate_keys.py`).
+    """
+    import librosa
 
-        minor_norm = (_MINOR_PROFILE - _MINOR_PROFILE.mean()) / _MINOR_PROFILE.std()
-        minor_corr = float(np.dot(rotated, minor_norm) / 12.0)
-        if minor_corr > best_corr:
-            best_corr = minor_corr
-            best_key = f"{pitch} minor"
-            best_camelot = _CAMELOT_MINOR[pitch]
-
-    return best_key, best_camelot
+    hop = 512
+    harmonic = librosa.effects.harmonic(y)
+    chroma = librosa.feature.chroma_cqt(y=harmonic, sr=sr, hop_length=hop)
+    bounds = segment_bounds(chroma.shape[1], sr / hop)
+    name, camelot, _confidence = estimate_key_segments(chroma, bounds, profile)
+    return name, camelot
 
 
 def normalize_bpm(bpm: float, min_bpm: float = MIN_BPM, max_bpm: float = MAX_BPM) -> float:
@@ -507,8 +456,8 @@ class AudioAnalyzer:
             raise FileNotFoundError(f"Archivo no encontrado: {path}")
 
         file_hash = compute_file_sha256(path)
+        existing = self.db.get_track_by_hash(file_hash)
         if not force:
-            existing = self.db.get_track_by_hash(file_hash)
             if existing is not None:
                 if existing.analysis_version < ANALYSIS_VERSION:
                     return self.upgrade_track(existing, path)
@@ -537,9 +486,7 @@ class AudioAnalyzer:
         rms = librosa.feature.rms(y=y)
         rms_energy = round(float(np.mean(rms)), 6)
 
-        chroma = librosa.feature.chroma_cqt(y=y, sr=sr)
-        chroma_mean = np.mean(chroma, axis=1)
-        key_musical, camelot_code = estimate_key_from_chroma(chroma_mean)
+        key_musical, camelot_code = estimate_track_key(y, sr)
 
         structure = analyze_structure(y, sr, duration_sec, beat_grid, bpm)
 
@@ -558,6 +505,14 @@ class AudioAnalyzer:
             analysis_version=ANALYSIS_VERSION,
             **structure,
         )
+        if existing is not None and existing.key_source == "manual":
+            # Una tonalidad puesta con `set-key` sobrevive a `set-bpm` y `scan --force`.
+            metadata = dataclasses.replace(
+                metadata,
+                key_musical=existing.key_musical,
+                camelot_code=existing.camelot_code,
+                key_source="manual",
+            )
         track_id = self.db.upsert_track(metadata)
         saved = self.db.get_track_by_hash(file_hash)
         if saved is not None:
@@ -567,10 +522,12 @@ class AudioAnalyzer:
     def upgrade_track(self, track: TrackMetadata, path: Path | None = None) -> TrackMetadata:
         """Actualiza el análisis de una pista indexada con una versión anterior.
 
-        Conserva BPM, rejilla de beats, energía y tonalidad (pueden venir de
-        `set-bpm`) y recalcula lo que depende del inicio de compás. El hash no
-        cambia, así que sus stems siguen valiendo. `path` es la ruta donde está
-        ahora el archivo, si se movió desde que se indexó.
+        Conserva BPM, rejilla de beats y energía (pueden venir de `set-bpm`) y
+        recalcula lo que depende del inicio de compás. La tonalidad se vuelve a
+        estimar si es automática y viene de antes de la versión 3; una puesta con
+        `set-key` no se toca. El hash no cambia, así que sus stems siguen
+        valiendo. `path` es la ruta donde está ahora el archivo, si se movió
+        desde que se indexó.
         """
         path = Path(path).resolve() if path is not None else Path(track.file_path)
         if not path.is_file():
@@ -579,6 +536,10 @@ class AudioAnalyzer:
         if duration_sec <= 0.0 or len(y) == 0:
             raise ValueError(f"El archivo de audio está vacío o corrupto: {path}")
         structure = analyze_structure(y, sr, duration_sec, track.beat_grid, track.bpm)
+        key: dict[str, str] = {}
+        if track.key_source == "auto" and track.analysis_version < 3:
+            key_musical, camelot_code = estimate_track_key(y, sr)
+            key = {"key_musical": key_musical, "camelot_code": camelot_code}
         updated = dataclasses.replace(
             track,
             file_path=str(path),
@@ -586,6 +547,7 @@ class AudioAnalyzer:
             analysis_version=ANALYSIS_VERSION,
             analyzed_at="",
             **structure,
+            **key,
         )
         self.db.upsert_track(updated)
         return self.db.get_track_by_hash(track.file_hash) or updated

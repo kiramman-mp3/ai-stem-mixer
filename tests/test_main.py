@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.analyzer import ScanSummary
+from src.config import ANALYSIS_VERSION
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.main import main
 from src.mixer import MixRenderResult
@@ -283,6 +284,43 @@ class TestUpgradeAnalysis(unittest.TestCase):
             self.assertEqual(rc, 0)
             up.assert_called_once()
             self.assertIn("3 pistas actualizadas", out.getvalue())
+
+
+class TestSetKey(unittest.TestCase):
+    def test_set_key_accepts_camelot_and_names_and_marks_manual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "Artista - Tema.wav")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "11B"]), 0)
+            (track,) = db.list_tracks()
+            self.assertEqual((track.key_musical, track.camelot_code), ("A major", "11B"))
+            self.assertEqual(track.key_source, "manual")
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "F#m"]), 0)
+            self.assertEqual(db.list_tracks()[0].camelot_code, "11A")
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "--auto"]), 0)
+            reverted = db.list_tracks()[0]
+            self.assertEqual(reverted.key_source, "auto")
+            self.assertLess(reverted.analysis_version, ANALYSIS_VERSION)
+
+    def test_set_key_rejects_bad_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            _seed_track_with_stems(DatabaseManager(db_path), root, "Tema.wav")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "13A"]), 1)
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema"]), 1)
+                self.assertEqual(
+                    main(["--db", str(db_path), "set-key", "tema", "8A", "--auto"]), 1
+                )
+                self.assertEqual(main(["--db", str(db_path), "set-key", "nada", "8A"]), 1)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from src.analyzer import (
     detect_phrase_boundaries,
     discover_audio_files,
     estimate_key_from_chroma,
+    estimate_track_key,
     estimate_vocal_presence,
     normalize_bpm,
     refine_bpm_from_beats,
@@ -208,8 +209,13 @@ class TestAnalyzerHelpers(unittest.TestCase):
             db = DatabaseManager(root / "lib.db")
             analyzer = AudioAnalyzer(db)
             first = analyzer.analyze_file(path)
+            db.upsert_track(dataclasses.replace(
+                first, key_musical="F# minor", camelot_code="11A", key_source="manual"
+            ))
             hinted = analyzer.analyze_file(path, force=True, bpm_hint=bpm)
             self.assertEqual(hinted.id, first.id)
+            # La tonalidad manual sobrevive al reanálisis con set-bpm.
+            self.assertEqual((hinted.key_musical, hinted.key_source), ("F# minor", "manual"))
             self.assertAlmostEqual(hinted.bpm, bpm, delta=1.0)
             self.assertEqual(len(db.list_tracks()), 1)
 
@@ -310,6 +316,42 @@ class TestDownbeatPhase(unittest.TestCase):
             (track,) = db.list_tracks()
             self.assertEqual(track.file_path, str(moved.resolve()))
             self.assertEqual(track.analysis_version, ANALYSIS_VERSION)
+
+    def test_estimate_track_key_on_chords(self) -> None:
+        sr = 22050
+        t = np.arange(int(sr * 1.0)) / sr
+
+        def chord(*freqs: float) -> np.ndarray:
+            return sum(0.2 * np.sin(2 * np.pi * f * t) for f in freqs)
+
+        a_minor = chord(220.0, 261.63, 329.63)
+        d_minor = chord(293.66, 349.23, 440.0)
+        e_major = chord(329.63, 415.30, 493.88)
+        y = np.concatenate([a_minor, d_minor, e_major, a_minor] * 3).astype(np.float32)
+        self.assertEqual(estimate_track_key(y, sr), ("A minor", "8A"))
+
+    def test_upgrade_reestimates_auto_key_and_keeps_manual(self) -> None:
+        import soundfile as sf
+
+        sr = 22050
+        y, times = _bar_song(sr, phase=0)
+        grid = [round(float(t), 4) for t in times]
+        for source, expected in (("auto", "A minor"), ("manual", "C major")):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "song.wav"
+                sf.write(str(path), y, sr)
+                db = DatabaseManager(root / "lib.db")
+                db.upsert_track(dataclasses.replace(
+                    _track(path, compute_file_sha256(path), version=2),
+                    beat_grid=grid, downbeat_grid=grid[::4], key_source=source,
+                ))
+                with patch("src.analyzer.estimate_track_key", return_value=("A minor", "8A")):
+                    AudioAnalyzer(db).upgrade_outdated()
+                (track,) = db.list_tracks()
+                self.assertEqual(track.key_musical, expected)
+                self.assertEqual(track.key_source, source)
+                self.assertEqual(track.analysis_version, ANALYSIS_VERSION)
 
 
 if __name__ == "__main__":

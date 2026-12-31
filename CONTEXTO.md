@@ -35,6 +35,7 @@ La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `que
 src/config.py           rutas y constantes (BPM, compases, modelos)
 src/db.py               esquema SQLite, migraciones por ALTER TABLE, upserts
 src/analyzer.py         ingesta, hash SHA-256, BPM refinado, Camelot, intro/outro
+src/key_detection.py    perfiles de tonalidad (krumhansl, temperley, edma), Camelot, MIREX
 src/separator.py        Demucs, elección de dispositivo, caché de stems
 src/openvino_demucs.py  red de HTDemucs en OpenVINO con STFT en CPU
 src/sequencer.py        costes Camelot/BPM/energía y orden del set
@@ -50,8 +51,10 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (143 pruebas)
+tests/                  una suite por módulo (157 pruebas)
 scripts/measure_library.py  mide las 4 estrategias en pares fijos de la biblioteca (JSON antes/después)
+scripts/fetch_giantsteps.py descarga GiantSteps+ (CC BY-SA 4.0) en data/giantsteps/
+scripts/evaluate_keys.py    compara métodos de tonalidad (MIREX) con GiantSteps o un CSV
 .github/workflows/ci.yml    CI: flake8 y pytest en Ubuntu con torch CPU (la GUI se salta sin pantalla)
 MASTER_PROMPT.md        especificación original del proyecto
 roadmap.md              pendientes y resultados medidos
@@ -65,10 +68,12 @@ pip install -r requirements-intel.txt   # opcional: OpenVINO para GPU Intel
 python -m src.main scan <carpeta> [--device openvino-gpu]
 python -m src.main build-mix salida.wav [--transition-bars 16]
 python -m src.main upgrade-analysis   # actualiza pistas con un análisis anterior
+python -m src.main set-key "<pista>" "B minor"   # tonalidad manual; --auto la devuelve al análisis
 python -m src.main gui
-python -m pytest          # 143 pruebas, ~1 min
+python -m pytest          # 157 pruebas, ~1 min
 python -m flake8 src tests scripts
 python -m scripts.measure_library data/medicion.json [--compare data/antes.json]
+python -m scripts.fetch_giantsteps && python -m scripts.evaluate_keys --giantsteps data/giantsteps
 ```
 
 No hay build: es una aplicación de escritorio que se ejecuta con Python.
@@ -76,8 +81,9 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 ## Convenciones y decisiones
 
 - Las pistas se identifican por SHA-256 del archivo; los stems se cachean por ese hash.
-- `ANALYSIS_VERSION` (en `config.py`, ahora 2) se guarda en cada pista. `scan` y `upgrade-analysis` actualizan las antiguas con `upgrade_track`, que conserva BPM, rejilla de beats, energía y tonalidad (pueden venir de `set-bpm`) y recalcula compases, intro/outro y frases. La versión entra en la clave de la caché de entrenamiento y en la validación de la red.
+- `ANALYSIS_VERSION` (en `config.py`, ahora 3) se guarda en cada pista. `scan` y `upgrade-analysis` actualizan las antiguas con `upgrade_track`, que conserva BPM, rejilla de beats y energía (pueden venir de `set-bpm`) y recalcula compases, intro/outro y frases; si la pista es anterior a la 3 y su tonalidad es automática, también la tonalidad. La versión entra en la clave de la caché de entrenamiento y en la validación de la red.
 - Inicio de compás (`estimate_downbeat_phase`): de los 4 desfases posibles gana el de más ataques de bombo (<150 Hz) y cambios de armonía en sus beats; si el desfase 0 queda a menos de `DOWNBEAT_MIN_MARGIN` del mejor, se mantiene el 0. Limitaciones: asume compás de 4 beats sin beats perdidos y no detecta trap a doble tempo (compás de 8 beats). Rekordbox (`Battito=1`) y Serato se anclan en `first_downbeat_sec`.
+- Tonalidad: perfil `edma` (`KEY_PROFILE`) votando en tramos de 15 s sobre el chroma CQT de la parte armónica (HPSS); cada tramo pesa por su número de tramas (`chroma_cqt` normaliza cada trama). MIREX como `mir_eval` (quinta solo hacia arriba). Medido con `scripts/evaluate_keys.py`: en GiantSteps+ (476 pistas) 0,682 MIREX y 63 % exactas, frente a 0,621 y 56 % de krumhansl sobre la mezcla entera. Límite: GiantSteps+ es EDM y `edma` se diseñó para EDM; la referencia de la biblioteca es pequeña. En la referencia de la biblioteca (`data/key_reference.csv`, 9 canciones con dos fuentes web coincidentes) acierta 8 de 9 frente a 7. `key_source` = `manual` (de `set-key`) no se recalcula nunca; `set-key --auto` lo devuelve a automático y baja `analysis_version` a 1 para que el siguiente `upgrade-analysis` lo reestime.
 - Si un archivo cambia de contenido en la misma ruta, su fila conserva el id, adopta el hash nuevo y pierde el registro de stems para volver a separarse (`DatabaseManager._reconcile_changed_path`).
 - Los cuerpos de cada canción se reproducen desde el audio original; los stems solo se usan en la ventana de transición.
 - Si el tempo difiere más de un 6 %, siempre se usa `drum_roll_cut` (4 compases), aunque se haya forzado otra estrategia.

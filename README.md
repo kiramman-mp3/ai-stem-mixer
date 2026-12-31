@@ -62,7 +62,7 @@ Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`
 
 ## ✨ Características
 
-* **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats* (el 1 de cada compás, estimado por los ataques de bombo y los cambios de armonía, no el primer beat detectado), límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) con perfiles Krumhansl-Schmuckler en `SQLite`.
+* **Análisis musical offline y persistente**: detecta BPM exacto (regresión sobre la rejilla de beats en lugar del tempo cuantizado de `librosa`), *beatgrid*, *downbeats* (el 1 de cada compás, estimado por los ataques de bombo y los cambios de armonía, no el primer beat detectado), límites de frase de 8 compases, energía RMS y código Camelot (`1A`-`12B`) en `SQLite`. La tonalidad se estima votando por tramos sobre la parte armónica (HPSS) con el perfil `edma`, elegido midiendo frente a GiantSteps+ y una referencia de la biblioteca; `set-key` la corrige a mano y esa corrección no se pisa al reanalizar.
 * **Separación de stems con caché por hash**: ejecuta `htdemucs` en lote con normalización conjunta para preservar el balance original y omite pistas ya procesadas.
 * **Aceleración en GPU Intel con OpenVINO**: en equipos sin NVIDIA, `openvino-gpu` ejecuta la red de Demucs en la GPU integrada (Intel Arc) y deja el STFT en la CPU, porque OpenVINO no admite números complejos. En un Core Ultra 9 285H separa 40 s de audio en 2,4 s frente a 31,6 s en CPU, con stems equivalentes (43-56 dB de SNR frente a PyTorch). Se elige sola con `auto` si hay GPU Intel.
 * **Secuenciación armónica por grafo**: construye el orden óptimo minimizando saltos de BPM, disonancias en la Rueda de Camelot y cambios bruscos en la curva de energía (`1-10`).
@@ -144,12 +144,15 @@ ai-stem-mixer/
 ├── .github/workflows/ci.yml # CI: flake8 y pytest en cada push y PR
 ├── docs/capturas/           # Capturas de la GUI con biblioteca sintética
 ├── scripts/
-│   └── measure_library.py   # Mide las 4 estrategias en pares fijos (JSON antes/después)
+│   ├── measure_library.py   # Mide las 4 estrategias en pares fijos (JSON antes/después)
+│   ├── fetch_giantsteps.py  # Descarga GiantSteps+ (tonalidades y audio) con MD5
+│   └── evaluate_keys.py     # Compara métodos de tonalidad (MIREX) frente a una referencia
 ├── src/
 │   ├── __init__.py          # Versión del paquete (lee VERSION)
 │   ├── config.py            # Rutas, constantes DSP y parámetros de Demucs
 │   ├── db.py                # Esquema SQLite, migraciones y acceso
 │   ├── analyzer.py          # Ingesta, BPM, Camelot, intro/outro y frases
+│   ├── key_detection.py     # Perfiles de tonalidad, Camelot, votación por segmentos y MIREX
 │   ├── separator.py         # Separación Demucs y normalización conjunta
 │   ├── openvino_demucs.py   # Red de Demucs en OpenVINO con STFT en CPU
 │   ├── sequencer.py         # Orden de la sesión por grafo Camelot/BPM/energía
@@ -184,6 +187,8 @@ ai-stem-mixer/
     ├── test_gui_app.py      # Humo de la ventana: páginas, ajustes y tutorial
     ├── test_gui_text.py     # Nombres sencillos de la interfaz
     ├── test_housekeeping.py # Limpieza y comando clean
+    ├── test_key_detection.py # Perfiles, nombres, Camelot y puntuación MIREX
+    ├── test_key_scripts.py  # Etiquetas de GiantSteps y extracción segura de zips
     ├── test_main.py         # Subcomandos de la CLI
     ├── test_measure_library.py # Resumen del script de medición
     ├── test_mixer.py        # DSP, 5 estrategias y render de extremo a extremo
@@ -269,15 +274,18 @@ En **Ajustes** se elige con qué preparar las canciones, la calidad, la duració
 | `python -m src.main build-mix <salida.wav> --quality-report calidad.json` | Guarda también las métricas en JSON. |
 | `python -m src.main build-mix <salida.wav> --brain-decides` | Deja elegir a la red si `train-brain` la validó; si no, deciden las reglas. |
 | `python -m src.main set-bpm "All About That Bass" 134` | Vuelve a analizar una pista partiendo de ese BPM (errores 3:2 o 2:1); conserva sus stems. |
+| `python -m src.main set-key "Not Like Us" "B minor"` | Fija la tonalidad a mano (también en Camelot, `10A`); `--auto` la devuelve al análisis automático. |
 | `python -m src.main refine-bpm` | Recalcula el BPM exacto de las pistas ya analizadas. |
-| `python -m src.main upgrade-analysis` | Actualiza las pistas analizadas con una versión anterior del análisis (inicio de compás y frases) sin tocar BPM, rejilla ni stems. `scan` también lo hace con las pistas de la carpeta. |
+| `python -m src.main upgrade-analysis` | Actualiza las pistas analizadas con una versión anterior del análisis (inicio de compás, frases y tonalidad automática) sin tocar BPM, rejilla, tonalidades manuales ni stems. `scan` también lo hace con las pistas de la carpeta. |
 | `python -m src.main train-brain --pairs 40` | Mide pares reales, valida la red y la guarda en `data/dj_brain.pt` y `data/dj_brain.json`. |
 | `python -m src.main export-rekordbox rekordbox.xml` | Exporta biblioteca y orden a Rekordbox XML. |
 | `python -m src.main export-serato <carpeta>` | Copia las canciones en el orden de la sesión y etiqueta solo las copias. |
 | `python -m src.main clean --dry-run` | Lista previsualizaciones y stems huérfanos; sin `--dry-run` los borra. |
 | `python -m src.main gui` | Abre la interfaz gráfica. |
-| `python -m pytest` | Ejecuta las 143 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
+| `python -m pytest` | Ejecuta las 157 pruebas unitarias y de integración (también con `python -m unittest discover -s tests`). |
 | `flake8 src tests scripts` | Comprueba el estilo PEP 8 (`max-line-length = 100`). |
+| `python -m scripts.fetch_giantsteps` | Descarga GiantSteps+ en `data/giantsteps/` (CC BY-SA 4.0, ~600 MB, no se versiona). |
+| `python -m scripts.evaluate_keys --giantsteps data/giantsteps` | Mide cada método de tonalidad; con `--csv ref.csv` (ruta, tonalidad) usa otra referencia. |
 | `python -m scripts.measure_library data/medicion.json` | Mide las transiciones de la biblioteca; con `--compare antes.json` compara dos mediciones. |
 
 ---
@@ -394,6 +402,8 @@ En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de
 * Rouard, Massa y Défossez, *Hybrid Transformers for Music Source Separation* (2022): el modelo `htdemucs`. [arXiv:2211.08553](https://arxiv.org/abs/2211.08553) y [facebookresearch/demucs](https://github.com/facebookresearch/demucs).
 * McFee et al., *librosa: Audio and Music Signal Analysis in Python* (2015): beat tracking, onsets y cromagramas. [librosa.org](https://librosa.org/).
 * Krumhansl y Kessler, perfiles tonales (1982), y el algoritmo de Krumhansl-Schmuckler para estimar la tonalidad.
+* Perfiles `temperley` y `edma` tomados de [Essentia](https://essentia.upf.edu/) (`key.cpp`); `edma` es de Faraldo et al., *Key Estimation in Electronic Dance Music* (2016).
+* [GiantSteps+ Key Dataset](https://zenodo.org/records/1095691) (CC BY-SA 4.0), usado solo para medir, sin redistribuirlo.
 * Rueda de Camelot (Mixed In Key) para la compatibilidad armónica entre tonalidades.
 * [Rubber Band Library](https://breakfastquay.com/rubberband/) a través de [Spotify Pedalboard](https://github.com/spotify/pedalboard) para el *time-stretch*.
 * [serato-tags](https://github.com/Holzhaus/serato-tags): documentación del formato de las etiquetas `Serato Markers2` y `Serato BeatGrid` (la implementación de `src/serato.py` es propia).
