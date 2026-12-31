@@ -178,6 +178,23 @@ class TestDatabaseManager(unittest.TestCase):
         self.assertIsNotNone(self.db.get_stems_by_hash("h"))
         self.assertIsNone(self.db.get_track_by_path("/music/song.wav"))
 
+    def test_migrates_v1_schema_without_analysis_version(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "old.db"
+            db = DatabaseManager(path)
+            db.upsert_track(_sample_track())
+            conn = sqlite3.connect(path)  # esquema anterior: sin la columna
+            conn.execute("ALTER TABLE tracks DROP COLUMN analysis_version;")
+            conn.commit()
+            conn.close()
+            migrated = DatabaseManager(path)
+            (track,) = migrated.list_tracks()
+            self.assertEqual(track.analysis_version, 1)
+            migrated.upsert_track(dataclasses.replace(track, analysis_version=2))
+            self.assertEqual(migrated.list_tracks()[0].analysis_version, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

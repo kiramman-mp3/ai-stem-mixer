@@ -146,7 +146,7 @@ def _row_to_track(row: sqlite3.Row) -> TrackMetadata:
         vocal_ratio_outro=row["vocal_ratio_outro"],
         phrase_boundaries=json.loads(phrases_raw) if phrases_raw else [],
         analyzed_at=row["analyzed_at"],
-        analysis_version=int(row["analysis_version"]) if "analysis_version" in keys else 1,
+        analysis_version=int(row["analysis_version"] or 1) if "analysis_version" in keys else 1,
     )
 
 
