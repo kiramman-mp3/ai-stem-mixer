@@ -197,6 +197,36 @@ class TestMixer(unittest.TestCase):
         ceiling = float(10.0 ** (-0.5 / 20.0))
         self.assertLessEqual(float(np.max(np.abs(limited))), ceiling + 1e-4)
 
+    def test_soft_limit_master_leaves_signal_below_ceiling_untouched(self) -> None:
+        # El limitador anterior saturaba todo lo que pasaba de −3,5 dBFS.
+        sr = 44100
+        t = np.arange(sr, dtype=np.float32) / sr
+        tone = 0.88 * np.sin(2 * np.pi * 440 * t)
+        stereo = np.vstack([tone, tone]).astype(np.float32)
+        np.testing.assert_array_equal(soft_limit_master(stereo, sr, ceiling_db=-1.0), stereo)
+
+    def test_soft_limit_master_ramps_gain_and_keeps_stereo_image(self) -> None:
+        sr = 44100
+        t = np.arange(sr, dtype=np.float64) / sr
+        base = 0.4 * np.sin(2 * np.pi * 60 * t)
+        base[sr // 2:sr // 2 + 200] += 1.5  # golpe aislado muy por encima del techo
+        stereo = np.vstack([base, 0.5 * base]).astype(np.float32)
+        out = soft_limit_master(stereo, sr, ceiling_db=-1.0)
+
+        ceiling = float(10.0 ** (-1.0 / 20.0))
+        self.assertLessEqual(float(np.max(np.abs(out))), ceiling + 1e-6)
+        np.testing.assert_allclose(out[1], 0.5 * out[0], atol=1e-6)
+        # La ganancia empieza a bajar antes del golpe (anticipación) y no salta.
+        hit = sr // 2
+        before = out[0, hit - 400:hit - 300] / stereo[0, hit - 400:hit - 300]
+        self.assertTrue(np.all(before > 0.99))
+        idx = np.flatnonzero(np.abs(stereo[0]) > 0.05)
+        gain = out[0, idx] / stereo[0, idx]
+        neighbours = np.diff(idx) == 1  # solo muestras contiguas
+        self.assertLess(float(np.max(np.abs(np.diff(gain)[neighbours]))), 0.01)
+        # Lejos del golpe, la señal vuelve a quedar intacta.
+        np.testing.assert_array_equal(out[:, -sr // 4:], stereo[:, -sr // 4:])
+
     def test_render_all_three_strategies(self) -> None:
         sr = 8000
         bar_samples = 400
