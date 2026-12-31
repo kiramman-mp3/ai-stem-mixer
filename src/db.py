@@ -280,9 +280,10 @@ class DatabaseManager:
         * Si otro registro ya tiene ese hash (el archivo quedó idéntico a otra
           pista), la fila de la ruta sobra y se borra.
 
-        En ambos casos los stems guardados eran del contenido anterior, así que
-        su registro se borra para volver a separar. Las carpetas en disco quedan
-        huérfanas y las recoge `clean`.
+        Los stems de la fila de la ruta eran del contenido anterior, así que su
+        registro se borra (en el primer caso, para volver a separar). Los stems
+        del otro registro ya corresponden al hash nuevo y se conservan. Las
+        carpetas en disco que quedan huérfanas las recoge `clean`.
         """
         stale = conn.execute(
             "SELECT id, file_hash FROM tracks WHERE file_path = ?;", (file_path,)
