@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import tkinter as tk
 from collections import deque
@@ -75,6 +76,8 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         self._on_verify = on_verify
         self._on_train = on_train
         self._closed = False
+        # Mensajes de los hilos de trabajo; solo `_tick` (hilo de Tk) los muestra.
+        self._messages: queue.Queue[str] = queue.Queue()
 
         self._cpu_hist: deque[float] = deque([0.0] * 60, maxlen=60)
         self._ram_hist: deque[float] = deque([0.0] * 60, maxlen=60)
@@ -205,8 +208,17 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         self.stem_canvas.pack(fill=tk.X)
 
     def _set_verify_msg(self, msg: str) -> None:
+        """Encola un mensaje; se puede llamar desde cualquier hilo."""
         if not self._closed:
-            self.after(0, lambda: self.verify_var.set(msg))
+            self._messages.put(msg)
+
+    def _drain_messages(self) -> None:
+        while True:
+            try:
+                msg = self._messages.get_nowait()
+            except queue.Empty:
+                return
+            self.verify_var.set(msg)
 
     def _handle_verify(self) -> None:
         if self._on_verify is None:
@@ -220,11 +232,8 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
     def _handle_train(self) -> None:
         if self._on_train is None:
             return
-        self.verify_var.set("Entrenando DeepDJTransitionNet (~9.7M parámetros)...")
-        threading.Thread(
-            target=lambda: self._on_train(self._set_verify_msg),
-            daemon=True,
-        ).start()
+        # Se llama en el hilo de Tk: la app decide si puede entrenar, avisa y lanza su hilo.
+        self._on_train(self._set_verify_msg)
 
     def _draw_architecture(self, state: dict[str, Any]) -> None:
         c = self.arch_canvas
@@ -416,6 +425,7 @@ class NeuralNetworkMonitorWindow(tk.Toplevel):
         self._draw_architecture(state)
         self._draw_usage_chart()
         self._draw_stem_bars(state.get("stem_levels", {}))
+        self._drain_messages()
 
         self.after(500, self._tick)
 

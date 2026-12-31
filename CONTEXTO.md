@@ -27,7 +27,7 @@ exports:   db + plan -> rekordbox.py (XML) / serato.py (copias etiquetadas)
 train:     brain_training mide las 4 estrategias largas por par y ajusta solo la capa final
 ```
 
-La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms.
+La GUI (`gui.py`) lanza las tareas largas en hilos y recibe eventos por una `queue` que lee `_poll_ui_loop` cada 100 ms. Los hilos nunca tocan Tk: los ajustes se leen antes de lanzarlos (`_mixer_factory`) y el monitor de IA encola sus mensajes y los muestra en su `_tick`. Entrenar la red marca la app como ocupada.
 
 ## Estructura
 
@@ -89,7 +89,7 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
   - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.
-  - El entrenamiento de la red no bloquea la GUI (`_busy`) y comparte el modelo con los renders.
+  - Los tests de GUI (`test_gui_app.py`) fallan de forma intermitente en Windows (~1 de cada 15 ejecuciones con 3 tests; más con más tests): Tcl a veces no lee `init.tcl` al crear otra instancia de `Tk()` en el mismo proceso. Ya pasaba antes de 1.0.1.0; repetir la ejecución. Conviene no añadir más tests que creen ventanas `Tk()` nuevas.
   - En el render real de 4 canciones, una transición `stem_swap` dio un salto de volumen de 5,5 dB (aviso de calidad); queda por investigar.
   - Textos desfasados: la ayuda de `--transition-bars` dice que `drum_roll_cut` dura 2 compases (son 4); `rekordbox.py` dice que no hay export a Serato.
 - Pendientes del roadmap: comprobar las copias en Serato DJ e instalador sin Python.
