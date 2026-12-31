@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     vocal_ratio_intro REAL NOT NULL,
     vocal_ratio_outro REAL NOT NULL,
     phrase_boundaries_json TEXT NOT NULL DEFAULT '[]',
+    analysis_version INTEGER NOT NULL DEFAULT 1,
+    key_source TEXT NOT NULL DEFAULT 'auto',
     analyzed_at TEXT NOT NULL
 );
 
@@ -86,6 +88,17 @@ class TrackMetadata:
     phrase_boundaries: list[float] = field(default_factory=list)
     analyzed_at: str = ""
     id: int | None = None
+    # Versión del análisis con que se calcularon rejilla y estructura (`ANALYSIS_VERSION`).
+    analysis_version: int = 1
+    # 'auto' (estimada) o 'manual' (`set-key`): una tonalidad manual no se recalcula.
+    key_source: str = "auto"
+
+    @property
+    def first_downbeat_sec(self) -> float:
+        """Primer 1 del compás: el ancla de la rejilla en las exportaciones."""
+        if self.downbeat_grid:
+            return float(self.downbeat_grid[0])
+        return float(self.beat_grid[0]) if self.beat_grid else 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +149,8 @@ def _row_to_track(row: sqlite3.Row) -> TrackMetadata:
         vocal_ratio_outro=row["vocal_ratio_outro"],
         phrase_boundaries=json.loads(phrases_raw) if phrases_raw else [],
         analyzed_at=row["analyzed_at"],
+        analysis_version=int(row["analysis_version"] or 1) if "analysis_version" in keys else 1,
+        key_source=(row["key_source"] or "auto") if "key_source" in keys else "auto",
     )
 
 
@@ -193,6 +208,14 @@ class DatabaseManager:
                     "ALTER TABLE tracks "
                     "ADD COLUMN phrase_boundaries_json TEXT NOT NULL DEFAULT '[]';"
                 )
+            if "analysis_version" not in track_cols:
+                conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 1;"
+                )
+            if "key_source" not in track_cols:
+                conn.execute(
+                    "ALTER TABLE tracks ADD COLUMN key_source TEXT NOT NULL DEFAULT 'auto';"
+                )
             stem_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(stems_cache);").fetchall()
             }
@@ -212,8 +235,9 @@ class DatabaseManager:
             duration_sec, sample_rate, bpm, beat_grid_json, downbeat_grid_json,
             rms_energy, key_musical, camelot_code,
             intro_start_sec, intro_end_sec, outro_start_sec, outro_end_sec,
-            vocal_ratio_intro, vocal_ratio_outro, phrase_boundaries_json, analyzed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            vocal_ratio_intro, vocal_ratio_outro, phrase_boundaries_json,
+            analysis_version, key_source, analyzed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_hash) DO UPDATE SET
             file_path = excluded.file_path,
             file_name = excluded.file_name,
@@ -233,6 +257,8 @@ class DatabaseManager:
             vocal_ratio_intro = excluded.vocal_ratio_intro,
             vocal_ratio_outro = excluded.vocal_ratio_outro,
             phrase_boundaries_json = excluded.phrase_boundaries_json,
+            analysis_version = excluded.analysis_version,
+            key_source = excluded.key_source,
             analyzed_at = excluded.analyzed_at;
         """
         params = (
@@ -255,6 +281,8 @@ class DatabaseManager:
             track.vocal_ratio_intro,
             track.vocal_ratio_outro,
             phrase_boundaries_json,
+            int(track.analysis_version),
+            track.key_source,
             analyzed_at,
         )
         with self.connect() as conn:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,17 +12,73 @@ import numpy as np
 
 from src.analyzer import (
     AudioAnalyzer,
+    choose_downbeat_phase,
     compute_downbeats,
+    downbeat_phase_scores,
+    estimate_downbeat_phase,
     compute_file_sha256,
     detect_intro_outro,
     detect_phrase_boundaries,
     discover_audio_files,
     estimate_key_from_chroma,
+    estimate_track_key,
     estimate_vocal_presence,
     normalize_bpm,
     refine_bpm_from_beats,
 )
+from src.config import ANALYSIS_VERSION
 from src.db import DatabaseManager, TrackMetadata
+
+
+def _track(path: Path, file_hash: str, version: int = ANALYSIS_VERSION) -> TrackMetadata:
+    return TrackMetadata(
+        file_hash=file_hash,
+        file_path=str(path.resolve()),
+        file_name=path.name,
+        file_size_bytes=12,
+        duration_sec=120.0,
+        sample_rate=44100,
+        bpm=128.0,
+        beat_grid=[0.0, 0.5],
+        downbeat_grid=[0.0],
+        rms_energy=0.1,
+        key_musical="C major",
+        camelot_code="8B",
+        intro_start_sec=0.0,
+        intro_end_sec=16.0,
+        outro_start_sec=104.0,
+        outro_end_sec=120.0,
+        vocal_ratio_intro=0.1,
+        vocal_ratio_outro=0.1,
+        analysis_version=version,
+    )
+
+
+def _bar_song(sr: int, phase: int, beats: int = 64, period: float = 0.5) -> tuple:
+    """Canción sintética: bombo fuerte en el 1, suave en el 3, hi-hat en todos
+    los beats y un acorde distinto por compás. El beat `phase` es el primer 1."""
+    rng = np.random.default_rng(0)
+    times = np.arange(beats) * period + 0.25
+    y = np.zeros(int(sr * (beats * period + 1)))
+    chords = (261.6, 293.7, 329.6, 349.2)
+
+    def burst(t: float, freq: float, amp: float) -> None:
+        i = int(t * sr)
+        k = np.arange(int(0.2 * sr))
+        y[i:i + k.size] += amp * np.sin(2 * np.pi * freq * k / sr) * np.exp(-k / (0.03 * sr))
+
+    for i, t in enumerate(times):
+        pos = (i - phase) % 4
+        if pos == 0:
+            burst(t, 55.0, 1.0)
+        elif pos == 2:
+            burst(t, 55.0, 0.4)
+        j = int(t * sr)
+        y[j:j + 400] += 0.2 * rng.standard_normal(400)
+        k = np.arange(int(period * sr))
+        freq = chords[((i - phase) // 4) % 4]
+        y[j:j + k.size] += 0.1 * np.sin(2 * np.pi * freq * k / sr)
+    return y.astype(np.float32), times
 
 
 class TestAnalyzerHelpers(unittest.TestCase):
@@ -124,28 +181,7 @@ class TestAnalyzerHelpers(unittest.TestCase):
             song_new.write_bytes(b"new-audio")
 
             cached_hash = compute_file_sha256(song_cached)
-            db.upsert_track(
-                TrackMetadata(
-                    file_hash=cached_hash,
-                    file_path=str(song_cached.resolve()),
-                    file_name="cached.wav",
-                    file_size_bytes=12,
-                    duration_sec=120.0,
-                    sample_rate=44100,
-                    bpm=128.0,
-                    beat_grid=[0.0, 0.5],
-                    downbeat_grid=[0.0],
-                    rms_energy=0.1,
-                    key_musical="C major",
-                    camelot_code="8B",
-                    intro_start_sec=0.0,
-                    intro_end_sec=16.0,
-                    outro_start_sec=104.0,
-                    outro_end_sec=120.0,
-                    vocal_ratio_intro=0.1,
-                    vocal_ratio_outro=0.1,
-                )
-            )
+            db.upsert_track(_track(song_cached, cached_hash))
 
             with patch.object(analyzer, "analyze_file") as mock_analyze:
                 summary = analyzer.scan_directory(root)
@@ -173,10 +209,149 @@ class TestAnalyzerHelpers(unittest.TestCase):
             db = DatabaseManager(root / "lib.db")
             analyzer = AudioAnalyzer(db)
             first = analyzer.analyze_file(path)
+            db.upsert_track(dataclasses.replace(
+                first, key_musical="F# minor", camelot_code="11A", key_source="manual"
+            ))
             hinted = analyzer.analyze_file(path, force=True, bpm_hint=bpm)
             self.assertEqual(hinted.id, first.id)
+            # La tonalidad manual sobrevive al reanálisis con set-bpm.
+            self.assertEqual((hinted.key_musical, hinted.key_source), ("F# minor", "manual"))
             self.assertAlmostEqual(hinted.bpm, bpm, delta=1.0)
             self.assertEqual(len(db.list_tracks()), 1)
+
+    def test_scan_directory_upgrades_outdated_tracks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = DatabaseManager(root / "test.db")
+            analyzer = AudioAnalyzer(db)
+            song = root / "old.wav"
+            song.write_bytes(b"old-audio")
+            db.upsert_track(_track(song, compute_file_sha256(song), version=1))
+
+            with patch.object(analyzer, "upgrade_track") as mock_upgrade, patch.object(
+                analyzer, "analyze_file"
+            ) as mock_analyze:
+                summary = analyzer.scan_directory(root)
+
+            self.assertEqual((summary.upgraded, summary.skipped_cached), (1, 0))
+            mock_upgrade.assert_called_once()
+            mock_analyze.assert_not_called()
+
+
+class TestDownbeatPhase(unittest.TestCase):
+    def test_compute_downbeats_with_phase(self) -> None:
+        grid = [float(i) for i in range(10)]
+        self.assertEqual(compute_downbeats(grid), [0.0, 4.0, 8.0])
+        self.assertEqual(compute_downbeats(grid, phase=3), [3.0, 7.0])
+
+    def test_scores_prefer_strong_beats(self) -> None:
+        kick = np.tile([0.2, 0.2, 1.0, 0.2], 8)
+        scores = downbeat_phase_scores(kick)
+        self.assertEqual(int(np.argmax(scores)), 2)
+        self.assertEqual(choose_downbeat_phase(scores), 2)
+
+    def test_tie_between_strong_beats_does_not_fall_back_to_weak_beat(self) -> None:
+        # Anacrusa con bombo igual en el 1 y el 3: el 0 y el 2 son tiempos débiles.
+        scores = downbeat_phase_scores(np.tile([0.2, 1.0, 0.2, 1.0], 8))
+        self.assertIn(choose_downbeat_phase(scores), (1, 3))
+
+    def test_first_beat_at_time_zero(self) -> None:
+        sr = 22050
+        y, times = _bar_song(sr, phase=2)
+        shifted = times - times[0]  # el primer beat cae en la trama 0
+        self.assertEqual(estimate_downbeat_phase(y[int(0.25 * sr):], sr, shifted), 2)
+
+    def test_no_clear_winner_keeps_first_beat(self) -> None:
+        # Bombo en todos los beats (four on the floor): no hay forma de saberlo.
+        self.assertEqual(choose_downbeat_phase(downbeat_phase_scores(np.ones(32))), 0)
+
+    def test_estimate_phase_on_synthetic_song(self) -> None:
+        sr = 22050
+        for phase in range(4):
+            y, times = _bar_song(sr, phase)
+            self.assertEqual(estimate_downbeat_phase(y, sr, times), phase)
+
+    def test_upgrade_keeps_bpm_and_beats(self) -> None:
+        import soundfile as sf
+
+        sr = 22050
+        y, times = _bar_song(sr, phase=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "song.wav"
+            sf.write(str(path), y, sr)
+            db = DatabaseManager(root / "lib.db")
+            grid = [round(float(t), 4) for t in times]
+            old = dataclasses.replace(
+                _track(path, compute_file_sha256(path), version=1),
+                beat_grid=grid, downbeat_grid=grid[::4], bpm=120.0, duration_sec=33.0,
+            )
+            db.upsert_track(old)
+            upgraded = AudioAnalyzer(db).analyze_file(path)
+
+            self.assertEqual(upgraded.analysis_version, ANALYSIS_VERSION)
+            self.assertEqual((upgraded.bpm, upgraded.beat_grid), (120.0, grid))
+            self.assertEqual(upgraded.downbeat_grid[:2], [grid[1], grid[5]])
+            self.assertEqual(upgraded.first_downbeat_sec, grid[1])
+            self.assertEqual(len(db.list_tracks()), 1)
+
+    def test_upgrade_follows_moved_file(self) -> None:
+        import soundfile as sf
+
+        sr = 22050
+        y, times = _bar_song(sr, phase=0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            moved = root / "nueva" / "song.wav"
+            moved.parent.mkdir()
+            sf.write(str(moved), y, sr)
+            db = DatabaseManager(root / "lib.db")
+            grid = [round(float(t), 4) for t in times]
+            db.upsert_track(dataclasses.replace(
+                _track(root / "song.wav", compute_file_sha256(moved), version=1),
+                beat_grid=grid, downbeat_grid=grid[::4],
+            ))
+            summary = AudioAnalyzer(db).scan_directory(root / "nueva")
+            self.assertEqual(summary.upgraded, 1)
+            (track,) = db.list_tracks()
+            self.assertEqual(track.file_path, str(moved.resolve()))
+            self.assertEqual(track.analysis_version, ANALYSIS_VERSION)
+
+    def test_estimate_track_key_on_chords(self) -> None:
+        sr = 22050
+        t = np.arange(int(sr * 1.0)) / sr
+
+        def chord(*freqs: float) -> np.ndarray:
+            return sum(0.2 * np.sin(2 * np.pi * f * t) for f in freqs)
+
+        a_minor = chord(220.0, 261.63, 329.63)
+        d_minor = chord(293.66, 349.23, 440.0)
+        e_major = chord(329.63, 415.30, 493.88)
+        y = np.concatenate([a_minor, d_minor, e_major, a_minor] * 3).astype(np.float32)
+        self.assertEqual(estimate_track_key(y, sr), ("A minor", "8A"))
+
+    def test_upgrade_reestimates_auto_key_and_keeps_manual(self) -> None:
+        import soundfile as sf
+
+        sr = 22050
+        y, times = _bar_song(sr, phase=0)
+        grid = [round(float(t), 4) for t in times]
+        for source, expected in (("auto", "A minor"), ("manual", "C major")):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "song.wav"
+                sf.write(str(path), y, sr)
+                db = DatabaseManager(root / "lib.db")
+                db.upsert_track(dataclasses.replace(
+                    _track(path, compute_file_sha256(path), version=2),
+                    beat_grid=grid, downbeat_grid=grid[::4], key_source=source,
+                ))
+                with patch("src.analyzer.estimate_track_key", return_value=("A minor", "8A")):
+                    AudioAnalyzer(db).upgrade_outdated()
+                (track,) = db.list_tracks()
+                self.assertEqual(track.key_musical, expected)
+                self.assertEqual(track.key_source, source)
+                self.assertEqual(track.analysis_version, ANALYSIS_VERSION)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.config import DATA_DIR, DEFAULT_DEMUCS_MODEL
+from src.config import ANALYSIS_VERSION, DATA_DIR, DEFAULT_DEMUCS_MODEL
 from src.quality import QUALITY_METRICS_VERSION
 
 logger = logging.getLogger(__name__)
@@ -448,6 +448,9 @@ class DJBrainService:
             return {}
         if meta.get("quality_metrics_version") != QUALITY_METRICS_VERSION:
             return {}
+        # Un análisis nuevo cambia compases y cues: lo medido con el anterior no vale.
+        if meta.get("analysis_version", 1) != ANALYSIS_VERSION:
+            return {}
         if meta.get("weights_sha256") != self._fingerprint:
             return {}
         return meta
@@ -457,7 +460,8 @@ class DJBrainService:
         """True si la red ganó a las reglas en pares reales que no vio al entrenar.
 
         La validación solo vale con las métricas con que se midió: si cambió
-        `QUALITY_METRICS_VERSION`, hay que volver a ejecutar `train-brain`.
+        `QUALITY_METRICS_VERSION` o `ANALYSIS_VERSION`, hay que volver a ejecutar
+        `train-brain`.
         """
         return bool(self._real_training_meta().get("validated", False))
 

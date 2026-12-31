@@ -12,6 +12,7 @@ from typing import Sequence
 from src.analyzer import AudioAnalyzer, normalize_bpm, refine_bpm_from_beats
 from src.config import (
     ALLOWED_TRANSITION_BARS,
+    ANALYSIS_VERSION,
     DEFAULT_DB_PATH,
     DEFAULT_DEMUCS_MODEL,
     DEFAULT_STEMS_CACHE_DIR,
@@ -20,10 +21,12 @@ from src.config import (
     MAX_BPM,
     MIN_BPM,
 )
-from src.db import DatabaseManager
+from src.db import DatabaseManager, TrackMetadata
 from src.housekeeping import find_cleanup_targets, remove_targets
+from src.key_detection import normalize_key_input
 from src.dsp import TimeStretchUnavailableError
 from src.mixer import MixRenderResult, StemMixer
+from src.quality import QUALITY_METRICS_VERSION
 from src.separator import StemSeparator, stems_exist_on_disk
 from src.sequencer import PlaylistSequencer
 
@@ -170,6 +173,28 @@ def build_parser() -> argparse.ArgumentParser:
     set_bpm_cmd.add_argument("track", help="Parte del nombre del archivo; debe ser única.")
     set_bpm_cmd.add_argument("bpm", type=float, help="Tempo real aproximado de la pista.")
 
+    set_key_cmd = subparsers.add_parser(
+        "set-key",
+        help="Fija a mano la tonalidad de una pista (Camelot como 8A o nombre como 'A minor').",
+    )
+    set_key_cmd.add_argument("track", help="Parte del nombre del archivo; debe ser única.")
+    set_key_cmd.add_argument(
+        "key", nargs="?", help="Código Camelot (8A, 11B) o tonalidad (A minor, F#m)."
+    )
+    set_key_cmd.add_argument(
+        "--auto",
+        action="store_true",
+        help="Vuelve a la tonalidad estimada; la próxima actualización del análisis la recalcula.",
+    )
+
+    subparsers.add_parser(
+        "upgrade-analysis",
+        help=(
+            "Actualiza las pistas analizadas con una versión anterior (inicio de compás, "
+            "frases y tonalidad estimada); conserva BPM, rejilla de beats, tonalidades "
+            "manuales y stems."
+        ),
+    )
     subparsers.add_parser(
         "status",
         help="Muestra el estado de la biblioteca indexada y los stems cacheados.",
@@ -193,8 +218,8 @@ def handle_scan(args: argparse.Namespace, db: DatabaseManager) -> int:
     )
     print(
         f"[scan] Análisis completado: total={scan_summary.total_files}, "
-        f"nuevas={scan_summary.analyzed}, cacheadas={scan_summary.skipped_cached}, "
-        f"errores={scan_summary.failed}"
+        f"nuevas={scan_summary.analyzed}, actualizadas={scan_summary.upgraded}, "
+        f"cacheadas={scan_summary.skipped_cached}, errores={scan_summary.failed}"
     )
 
     if not args.skip_stems:
@@ -296,7 +321,7 @@ def print_quality_summary(result: MixRenderResult) -> None:
     measured = [d for d in result.transitions if d.quality is not None]
     if not measured:
         return
-    print("[calidad] Pico pre-limitador | salto vol. | graves extra | desfase beats")
+    print("[calidad] Pico pre-limitador | salto borde | bajón | graves extra | desfase beats")
     for dec in measured:
         q = dec.quality
         assert q is not None
@@ -305,7 +330,8 @@ def print_quality_summary(result: MixRenderResult) -> None:
         print(
             f"  {mark}{dec.from_track} -> {dec.to_track} [{dec.strategy.value}, "
             f"{dec.transition_bars} compases]: {q.peak_dbfs:+.1f} dBFS | "
-            f"{q.loudness_jump_db:.1f} dB | {q.bass_excess_db:+.1f} dB | {offset}"
+            f"{q.edge_jump_db:.1f} dB | {q.level_dip_db:.1f} dB | "
+            f"{q.bass_excess_db:+.1f} dB | {offset}"
         )
     warnings = result.quality_warnings
     if warnings:
@@ -320,6 +346,7 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
     """Guarda las métricas del render en JSON para comparar versiones del motor."""
     report = {
         "output": str(result.output_path),
+        "quality_metrics_version": QUALITY_METRICS_VERSION,
         "duration_sec": result.duration_sec,
         "master_peak_dbfs": result.master_peak_dbfs,
         "transitions": [
@@ -344,6 +371,8 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
         MIN_TRAINING_PAIRS,
         choose_pairs,
         collect_samples,
+        outdated_message,
+        outdated_tracks,
         train_on_real,
     )
     from src.dj_brain import DJBrainService
@@ -351,6 +380,10 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     tracks = [t for t in db.list_tracks() if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))]
     if len(tracks) < 2:
         print("Error: hacen falta al menos 2 pistas con stems.", file=sys.stderr)
+        return 1
+    stale = outdated_tracks(tracks)
+    if stale:
+        print(f"Error: {outdated_message(len(stale))}", file=sys.stderr)
         return 1
     plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
     pairs = choose_pairs(plan, tracks, args.pairs)
@@ -475,6 +508,58 @@ def handle_set_bpm(args: argparse.Namespace, db: DatabaseManager) -> int:
     return 0
 
 
+def _find_unique_track(db: DatabaseManager, needle: str) -> TrackMetadata | None:
+    """La única pista cuyo nombre contiene `needle`, o None (con el error ya impreso)."""
+    matches = [t for t in db.list_tracks() if needle.lower() in t.file_name.lower()]
+    if len(matches) != 1:
+        names = ", ".join(t.file_name for t in matches[:5]) or "ninguna"
+        print(f"Error: '{needle}' coincide con {len(matches)} pistas ({names}).", file=sys.stderr)
+        return None
+    return matches[0]
+
+
+def handle_set_key(args: argparse.Namespace, db: DatabaseManager) -> int:
+    """Ejecuta `set-key <pista> <tonalidad>`: corrige la tonalidad y la protege.
+
+    Con `--auto` la pista vuelve a contar como estimada; su tonalidad se recalcula
+    en la próxima actualización del análisis (`upgrade-analysis` o `scan --force`).
+    """
+    if not args.auto and not args.key:
+        print("Error: indica la tonalidad (por ejemplo 8A) o usa --auto.", file=sys.stderr)
+        return 1
+    if args.auto and args.key:
+        print("Error: usa una tonalidad o --auto, no las dos cosas.", file=sys.stderr)
+        return 1
+    track = _find_unique_track(db, args.track)
+    if track is None:
+        return 1
+    if args.auto:
+        updated = dataclasses.replace(track, key_source="auto", analysis_version=1)
+        db.upsert_track(updated)
+        print(f"[set-key] {track.file_name}: vuelve a la tonalidad estimada; "
+              "ejecuta `upgrade-analysis` para recalcularla.")
+        return 0
+    try:
+        name, camelot = normalize_key_input(args.key)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    db.upsert_track(
+        dataclasses.replace(track, key_musical=name, camelot_code=camelot, key_source="manual")
+    )
+    print(f"[set-key] {track.file_name}: {track.camelot_code} -> {camelot} ({name}), manual.")
+    return 0
+
+
+def handle_upgrade_analysis(db: DatabaseManager) -> int:
+    """Ejecuta `upgrade-analysis` sobre toda la biblioteca indexada."""
+    done, failed = AudioAnalyzer(db).upgrade_outdated(
+        on_progress=lambda p, state: print(f"  - {p.name}: {state}")
+    )
+    print(f"[upgrade-analysis] {done} pistas actualizadas, {failed} con error.")
+    return 1 if failed else 0
+
+
 def handle_status(db: DatabaseManager) -> int:
     """Ejecuta el comando `status`."""
     tracks = db.list_tracks()
@@ -499,6 +584,9 @@ def handle_status(db: DatabaseManager) -> int:
         )
     print("-" * 78)
     print(f"Stems listos en caché: {cached_count}/{len(tracks)}")
+    stale = sum(t.analysis_version < ANALYSIS_VERSION for t in tracks)
+    if stale:
+        print(f"Análisis antiguo en {stale} pista(s): ejecuta `upgrade-analysis`.")
     return 0
 
 
@@ -528,6 +616,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handle_set_bpm(args, db)
     if args.command == "refine-bpm":
         return handle_refine_bpm(db)
+    if args.command == "set-key":
+        return handle_set_key(args, db)
+    if args.command == "upgrade-analysis":
+        return handle_upgrade_analysis(db)
     if args.command == "status":
         return handle_status(db)
     if args.command == "gui":

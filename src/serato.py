@@ -90,7 +90,7 @@ def track_cues(track: TrackMetadata) -> list[tuple[int, float, tuple[int, int, i
 def write_serato_tags(path: Path, track: TrackMetadata) -> None:
     """Escribe cues y rejilla en `path` (FLAC o MP3). No llamar sobre originales."""
     markers = encode_markers2(track_cues(track))
-    first_beat = track.beat_grid[0] if track.beat_grid else 0.0
+    first_beat = track.first_downbeat_sec  # el marcador de Serato es el 1 del compás
     grid = encode_beatgrid(first_beat, track.bpm)
     suffix = path.suffix.lower()
     if suffix == ".flac":

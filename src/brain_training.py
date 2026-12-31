@@ -34,7 +34,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.config import BEATMATCH_TOLERANCE
+from src.config import ANALYSIS_VERSION, BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 from src.dsp import TimeStretchUnavailableError
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -84,6 +84,7 @@ class RealTrainingReport:
     validated: bool
     weights_path: str
     quality_metrics_version: int = QUALITY_METRICS_VERSION
+    analysis_version: int = ANALYSIS_VERSION
     params_pairs: int = 0
     params_score: float | None = None
     default_params_score: float | None = None
@@ -128,8 +129,33 @@ class RealTrainingReport:
 
 
 def pair_key(a: TrackMetadata, b: TrackMetadata, bars: int) -> str:
-    """Clave de caché de un par; incluye la versión de las métricas de calidad."""
-    return f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+    """Clave de caché de un par con las versiones de las métricas y del análisis.
+
+    Un análisis nuevo cambia compases y cues, y con ellos las transiciones
+    medidas: sus puntuaciones guardadas ya no valen. También entran la tonalidad
+    y el BPM, que `set-key` y `set-bpm` cambian sin tocar la versión.
+    """
+    return (
+        f"{a.file_hash}:{b.file_hash}:{bars}:q{QUALITY_METRICS_VERSION}"
+        f":a{a.analysis_version}.{b.analysis_version}"
+        f":k{a.camelot_code}.{b.camelot_code}:b{a.bpm:.2f}.{b.bpm:.2f}"
+    )
+
+
+def outdated_tracks(tracks: list[TrackMetadata]) -> list[TrackMetadata]:
+    """Pistas con un análisis anterior a `ANALYSIS_VERSION`.
+
+    No se entrena con ellas: el informe diría que la red vale para el análisis
+    actual aunque se midió con el antiguo.
+    """
+    return [t for t in tracks if t.analysis_version < ANALYSIS_VERSION]
+
+
+def outdated_message(count: int) -> str:
+    return (
+        f"{count} pista(s) tienen un análisis anterior; actualízalas antes de entrenar "
+        "(`upgrade-analysis` o volver a analizar la carpeta)."
+    )
 
 
 def choose_pairs(

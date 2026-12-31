@@ -11,6 +11,8 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from src.analyzer import ScanSummary
+from src.config import ANALYSIS_VERSION
 from src.db import DatabaseManager, StemCacheRecord, TrackMetadata
 from src.main import main
 from src.mixer import MixRenderResult
@@ -38,6 +40,7 @@ def _seed_track_with_stems(db: DatabaseManager, root: Path, name: str = "song.wa
         outro_end_sec=120.0,
         vocal_ratio_intro=0.1,
         vocal_ratio_outro=0.1,
+        analysis_version=ANALYSIS_VERSION,
     )
     track_id = db.upsert_track(track)
     stem_dir = root / "stems" / f"hash_{name}"
@@ -82,6 +85,30 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertIn("track_a.wav", buf2.getvalue())
             self.assertIn("1/1", buf2.getvalue())
+            self.assertNotIn("upgrade-analysis", buf2.getvalue())
+
+            (track,) = db.list_tracks()
+            db.upsert_track(dataclasses.replace(track, analysis_version=1))
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                main(["--db", str(db_path), "status"])
+            self.assertIn("Análisis antiguo en 1 pista(s)", buf3.getvalue())
+
+    def test_train_brain_refuses_outdated_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "a.wav")
+            _seed_track_with_stems(db, root, "b.wav")
+            old = db.list_tracks()[0]
+            db.upsert_track(dataclasses.replace(old, analysis_version=1))
+            err = io.StringIO()
+            with redirect_stderr(err), patch("src.brain_training.collect_samples") as collect:
+                rc = main(["--db", str(db_path), "train-brain", "--pairs", "5"])
+            self.assertEqual(rc, 1)
+            self.assertIn("upgrade-analysis", err.getvalue())
+            collect.assert_not_called()
 
     def test_scan_command_invokes_analyzer_and_separator(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,9 +121,9 @@ class TestCLI(unittest.TestCase):
                 patch("src.main.AudioAnalyzer.scan_directory") as mock_scan,
                 patch("src.main.StemSeparator.process_pending_tracks") as mock_sep,
             ):
-                mock_scan.return_value = type(
-                    "S", (), {"total_files": 1, "analyzed": 1, "skipped_cached": 0, "failed": 0}
-                )()
+                mock_scan.return_value = ScanSummary(
+                    total_files=1, analyzed=1, skipped_cached=0, failed=0
+                )
                 mock_sep.return_value = type(
                     "S", (), {"total_tracks": 1, "separated": 1, "skipped_cached": 0, "failed": 0}
                 )()
@@ -268,6 +295,57 @@ class TestCLI(unittest.TestCase):
             col.assert_called_once()
             fit.assert_called_once()
             self.assertIn("VALIDADA", out.getvalue())
+
+
+class TestUpgradeAnalysis(unittest.TestCase):
+    def test_upgrade_analysis_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "lib.db"
+            DatabaseManager(db_path)
+            out = io.StringIO()
+            with patch("src.main.AudioAnalyzer.upgrade_outdated", return_value=(3, 0)) as up:
+                with redirect_stdout(out):
+                    rc = main(["--db", str(db_path), "upgrade-analysis"])
+            self.assertEqual(rc, 0)
+            up.assert_called_once()
+            self.assertIn("3 pistas actualizadas", out.getvalue())
+
+
+class TestSetKey(unittest.TestCase):
+    def test_set_key_accepts_camelot_and_names_and_marks_manual(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            db = DatabaseManager(db_path)
+            _seed_track_with_stems(db, root, "Artista - Tema.wav")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "11B"]), 0)
+            (track,) = db.list_tracks()
+            self.assertEqual((track.key_musical, track.camelot_code), ("A major", "11B"))
+            self.assertEqual(track.key_source, "manual")
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "F#m"]), 0)
+            self.assertEqual(db.list_tracks()[0].camelot_code, "11A")
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "--auto"]), 0)
+            reverted = db.list_tracks()[0]
+            self.assertEqual(reverted.key_source, "auto")
+            self.assertLess(reverted.analysis_version, ANALYSIS_VERSION)
+
+    def test_set_key_rejects_bad_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "lib.db"
+            _seed_track_with_stems(DatabaseManager(db_path), root, "Tema.wav")
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema", "13A"]), 1)
+                self.assertEqual(main(["--db", str(db_path), "set-key", "tema"]), 1)
+                self.assertEqual(
+                    main(["--db", str(db_path), "set-key", "tema", "8A", "--auto"]), 1
+                )
+                self.assertEqual(main(["--db", str(db_path), "set-key", "nada", "8A"]), 1)
 
 
 if __name__ == "__main__":

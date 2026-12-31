@@ -10,13 +10,12 @@ librosa>=0.10.1
 demucs>=4.0.1
 torch>=2.1.0
 torchaudio>=2.1.0
+# Lo importa la red de HTDemucs; se declara porque src/openvino_demucs.py lo usa directamente.
+einops>=0.6
 
 # Audio manipulation, time-stretching & FX (used in rendering/mixing)
 pyrubberband>=0.3.0
 pedalboard>=0.9.0
-
-# Aceleración de Demucs en GPU Intel (Arc) con OpenVINO: --device openvino-gpu
-openvino>=2025.0
 
 # Etiquetas de Serato en las copias exportadas (export-serato)
 mutagen>=1.47

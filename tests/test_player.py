@@ -219,6 +219,7 @@ class TestRealtimeAudioPlayer(unittest.TestCase):
                 player.close()
 
     def test_failed_stream_does_not_stay_playing(self) -> None:
+        import sys
         from unittest.mock import MagicMock, patch
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -227,7 +228,10 @@ class TestRealtimeAudioPlayer(unittest.TestCase):
                 player.load(self._ramp_wav(tmp))
                 stream = MagicMock()
                 stream.start.side_effect = RuntimeError("sin dispositivo")
-                with patch("sounddevice.OutputStream", return_value=stream):
+                # Módulo falso: importar el real falla en máquinas sin audio (la CI).
+                fake_sd = MagicMock()
+                fake_sd.OutputStream.return_value = stream
+                with patch.dict(sys.modules, {"sounddevice": fake_sd}):
                     with self.assertRaises(RuntimeError):
                         player.play()
                 stream.close.assert_called_once()

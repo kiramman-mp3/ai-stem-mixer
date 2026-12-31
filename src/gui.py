@@ -507,7 +507,8 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
                 self._events.put(
                     (
                         "scan_done",
-                        f"{scan_res.analyzed} canciones nuevas analizadas y "
+                        f"{scan_res.analyzed} canciones nuevas analizadas, "
+                        f"{scan_res.upgraded} actualizadas y "
                         f"{sep_res.separated} preparadas",
                     )
                 )
@@ -869,7 +870,13 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
             report_cb(msg)
 
         try:
-            from src.brain_training import choose_pairs, collect_samples, train_on_real
+            from src.brain_training import (
+                choose_pairs,
+                collect_samples,
+                outdated_message,
+                outdated_tracks,
+                train_on_real,
+            )
 
             local_db = DatabaseManager(self.db.db_path)
             tracks = [
@@ -877,6 +884,9 @@ class StemMixerGUI(StudioLayoutMixin, TutorialMixin):
                 for t in local_db.list_tracks()
                 if stems_exist_on_disk(local_db.get_stems_by_hash(t.file_hash))
             ]
+            stale = outdated_tracks(tracks)
+            if stale:
+                raise RuntimeError(outdated_message(len(stale)))
             plan = [step.track for step in PlaylistSequencer().sequence(tracks)]
             pairs = choose_pairs(plan, tracks, max_pairs=24)
             progress(f"Midiendo {len(pairs)} pares reales (puede tardar varios minutos)...")

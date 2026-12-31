@@ -76,6 +76,18 @@ class TestRekordbox(unittest.TestCase):
         order = [t.get("Key") for t in doc.findall("./PLAYLISTS/NODE/NODE/TRACK")]
         self.assertEqual(order, ["2", "1"])
 
+    def test_grid_starts_at_first_downbeat(self) -> None:
+        import dataclasses
+
+        # El primer beat es una anacrusa: la rejilla debe anclarse en el 1 del compás.
+        track = dataclasses.replace(
+            _track(1, "A - Uno.flac", Path.cwd()),
+            beat_grid=[0.1, 0.6, 1.1], downbeat_grid=[0.6],
+        )
+        tempo = build_rekordbox_xml([track]).getroot().find("./COLLECTION/TRACK/TEMPO")
+        assert tempo is not None
+        self.assertEqual((tempo.get("Inizio"), tempo.get("Battito")), ("0.600", "1"))
+
     def test_export_command_writes_valid_xml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
