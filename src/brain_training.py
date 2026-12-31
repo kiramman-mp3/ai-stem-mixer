@@ -411,7 +411,14 @@ def cross_validate(
 ) -> tuple[int, float, float, float]:
     """(pares evaluados, media de red, reglas y mejor estrategia posible) en pares
     cuyas canciones la red no oyó al entrenar. Las medias usan solo los evaluados."""
-    picked, evaluated = held_out_picks(feats, samples, seed)
+    return _held_out_scores(samples, *held_out_picks(feats, samples, seed))
+
+
+def _held_out_scores(
+    samples: list[RealSample],
+    picked: np.ndarray,
+    evaluated: np.ndarray,
+) -> tuple[int, float, float, float]:
     n = int(evaluated.sum())
     if n == 0:
         return 0, float("nan"), float("nan"), float("nan")
@@ -448,7 +455,7 @@ def train_on_real(
 
     feats = _features(service, samples)
     picked, evaluated = held_out_picks(feats, samples)
-    n_eval, net, rules, oracle = cross_validate(feats, samples)
+    n_eval, net, rules, oracle = _held_out_scores(samples, picked, evaluated)
     validated = bool(n_eval >= MIN_VALIDATION_PAIRS and net > rules + margin)
 
     # La capa de estrategia no influye en los parámetros: se comparan antes de
