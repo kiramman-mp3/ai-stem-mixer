@@ -17,6 +17,7 @@ from src.brain_training import (
     collect_samples,
     compare_params,
     cross_validate,
+    song_folds,
     train_on_real,
 )
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -33,7 +34,7 @@ def _sample(i: int, best: str, rule: str, rng: np.random.Generator) -> RealSampl
     ctx = np.zeros(20, dtype=np.float32)
     # Señal aprendible: el canal de voz indica qué estrategia gana.
     seq[:, 0] = 0.9 if best == "stem_swap" else 0.1
-    return RealSample(f"k{i}", seq, ctx, scores, STRATEGY_TO_IDX[rule])
+    return RealSample(f"a{i}:b{i}:16:q2", seq, ctx, scores, STRATEGY_TO_IDX[rule])
 
 
 class TestBrainTraining(unittest.TestCase):
@@ -77,6 +78,30 @@ class TestBrainTraining(unittest.TestCase):
         self.assertAlmostEqual(rules, 0.5, places=4)
         self.assertAlmostEqual(oracle, 0.9, places=4)
         self.assertGreater(net, 0.85)
+
+    def test_song_folds_never_test_on_songs_seen_in_training(self) -> None:
+        import torch
+
+        from src.brain_training import _songs, out_of_fold_picks
+
+        rng = np.random.default_rng(4)
+        songs = [f"s{i}" for i in range(12)]
+        samples = []
+        for i in range(30):  # pares encadenados que comparten canciones
+            a, b = songs[i % 12], songs[(i * 5 + 1) % 12]
+            x = _sample(i, "bass_swap", "bass_swap", rng)
+            samples.append(dataclasses.replace(x, key=f"{a}:{b}:16:q2"))
+        folds = song_folds(samples, 4)
+        self.assertEqual(sorted(np.concatenate(folds).tolist()), list(range(30)))
+        for test in folds:
+            held = {song for i in test for song in _songs(samples[i])}
+            train = [x for x in samples if not held.intersection(_songs(x))]
+            self.assertTrue(all(not held.intersection(_songs(x)) for x in train))
+
+        feats = torch.from_numpy(np.stack([x.seq.reshape(-1) for x in samples]))
+        picked, net, rules, _ = out_of_fold_picks(feats, samples, 4)
+        self.assertEqual(picked.shape, (30,))
+        self.assertAlmostEqual(rules, 0.9, places=4)
 
     def test_train_on_real_saves_report_and_gates_brain_decides(self) -> None:
         rng = np.random.default_rng(1)

@@ -8,10 +8,11 @@ puntúa en cada par.
 Con unas decenas de pares, reentrenar los ~10M parámetros solo memorizaría. Por
 eso el cuerpo de la red (preentrenado con las reglas sobre datos sintéticos) se
 congela y solo se ajusta la capa final de estrategia sobre sus 256 rasgos. Antes
-de guardar, una validación cruzada por pares compara la estrategia que elegiría
-la red con la de las reglas en pares que no vio al entrenar. Solo si la red gana
-por un margen claro se marca como validada y `StemMixer(brain_decides=True)` le
-deja decidir.
+de guardar, una validación cruzada por canciones compara la estrategia que
+elegiría la red con la de las reglas en pares cuyas canciones no oyó al entrenar
+(repartir pares al azar dejaría A -> C en el entrenamiento y A -> B en la
+prueba). Solo si la red gana por un margen claro se marca como validada y
+`StemMixer(brain_decides=True)` le deja decidir.
 
 Los parámetros que predice la red (punto de swap, ducking y filtro) no se ajustan
 con estos pares: vienen del preentrenamiento. Por eso cada par se renderiza
@@ -90,7 +91,7 @@ class RealTrainingReport:
     def summary(self) -> str:
         verdict = "VALIDADA: puede decidir" if self.validated else "no supera a las reglas"
         text = (
-            f"{self.pairs} pares, validación cruzada {self.folds} particiones | "
+            f"{self.pairs} pares, validación cruzada por canciones ({self.folds} grupos) | "
             f"red {self.net_score:.3f} vs reglas {self.rules_score:.3f} "
             f"(máximo posible {self.oracle_score:.3f}) | {verdict}"
         )
@@ -364,22 +365,55 @@ def cross_validate(
     return out_of_fold_picks(feats, samples, folds, seed)[1:]
 
 
+def _songs(sample: RealSample) -> tuple[str, str]:
+    """Hashes de las canciones A y B del par (están al principio de la clave)."""
+    a, b = sample.key.split(":")[:2]
+    return a, b
+
+
+def song_folds(samples: list[RealSample], folds: int, seed: int = 0) -> list[np.ndarray]:
+    """Particiones de prueba en las que ninguna canción sale en el entrenamiento.
+
+    Las canciones se reparten en `folds` grupos; un par va a la partición del grupo
+    de su canción A. Al entrenar para esa partición se excluyen todos los pares que
+    comparten alguna canción con ella (A -> C, C -> A, B -> A...), para que la red
+    se mida con canciones que no ha oído.
+    """
+    songs = sorted({song for sample in samples for song in _songs(sample)})
+    order = np.random.default_rng(seed).permutation(len(songs))
+    group = {songs[i]: rank % folds for rank, i in enumerate(order)}
+    return [
+        np.array([i for i, x in enumerate(samples) if group[_songs(x)[0]] == k], dtype=np.int64)
+        for k in range(folds)
+    ]
+
+
 def out_of_fold_picks(
     feats: torch.Tensor,
     samples: list[RealSample],
     folds: int,
     seed: int = 0,
 ) -> tuple[np.ndarray, float, float, float]:
-    """Estrategia que elige la red en cada par sin haberlo visto, y las tres medias
-    de `cross_validate`."""
+    """Estrategia que elige la red en cada par sin haber oído sus canciones, y las
+    tres medias de `cross_validate`.
+
+    Si para una partición no queda ningún par de entrenamiento sin canciones en
+    común, en ella eligen las reglas (no hay nada de lo que aprender).
+    """
     scores = np.stack([s.scores for s in samples])
     rule_idx = np.array([s.rule_idx for s in samples])
     n = len(samples)
-    order = np.random.default_rng(seed).permutation(n)
-    picked = np.zeros(n, dtype=np.int64)
-    for k in range(folds):
-        test = order[k::folds]
-        train = np.setdiff1d(order, test)
+    picked = rule_idx.copy()
+    for k, test in enumerate(song_folds(samples, folds, seed)):
+        if test.size == 0:
+            continue
+        held = {song for i in test for song in _songs(samples[i])}
+        train = np.array(
+            [i for i, x in enumerate(samples) if not held.intersection(_songs(x))],
+            dtype=np.int64,
+        )
+        if train.size == 0:
+            continue
         head = fit_head(feats[train], scores[train], seed=seed + k)
         picked[test] = _choose(head, feats[test], scores[test])
     rows = np.arange(n)
