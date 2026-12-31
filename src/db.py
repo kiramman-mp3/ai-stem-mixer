@@ -323,7 +323,12 @@ class DatabaseManager:
         return [_row_to_track(row) for row in rows]
 
     def upsert_stems_cache(self, record: StemCacheRecord) -> int:
-        """Inserta o actualiza el registro de stems cacheados para una pista."""
+        """Inserta o actualiza el registro de stems cacheados para una pista.
+
+        Un registro nuevo describe stems recién escritos, así que sus ganancias
+        sustituyen a las guardadas (normalmente `None`, para recalcularlas): las
+        anteriores se ajustaron a otros stems.
+        """
         created_at = record.created_at or _utc_now_iso()
         stem_gains_json = (
             json.dumps(record.stem_gains) if record.stem_gains is not None else None
@@ -344,7 +349,7 @@ class DatabaseManager:
             other_path = excluded.other_path,
             sample_rate = excluded.sample_rate,
             normalized_peak_db = excluded.normalized_peak_db,
-            stem_gains_json = COALESCE(excluded.stem_gains_json, stems_cache.stem_gains_json),
+            stem_gains_json = excluded.stem_gains_json,
             created_at = excluded.created_at;
         """
         params = (

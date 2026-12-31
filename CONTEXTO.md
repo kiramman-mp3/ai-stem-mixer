@@ -84,7 +84,6 @@ No hay build: es una aplicación de escritorio que se ejecuta con Python.
 - Versión `1.0.0` en `src/__init__.py` y etiqueta `v1.0.0` en `main` (anterior a la regla de cuatro números; no hay archivo `VERSION`).
 - Funciona de punta a punta por CLI y GUI; pruebas y linter en verde.
 - Problemas conocidos (análisis del 2026-12-30), sin corregir todavía:
-  - Al volver a separar stems se conservan las `stem_gains` calculadas para los stems anteriores (`COALESCE` en `upsert_stems_cache`).
   - El secuenciador es O(n⁴): ~16 s con 100 pistas, y la GUI lo ejecuta en el hilo principal.
   - `soft_limit_master` es una curva de saturación por muestra a partir de −3,5 dBFS, no un limitador transparente.
   - Los parámetros que predice la red (punto de swap, ducking, filtro) no se usan en el render.

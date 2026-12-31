@@ -152,6 +152,18 @@ class TestDatabaseManager(unittest.TestCase):
         assert kept is not None
         self.assertEqual(kept.track_id, b_id)
 
+    def test_reseparation_discards_gains_fitted_to_old_stems(self) -> None:
+        track_id = self.db.upsert_track(_sample_track("h", "/music/song.wav"))
+        self._stems_for(track_id, "h")
+        self.db.update_stem_gains("h", {"vocals": 1.3, "drums": 0.9, "bass": 1.1, "other": 1.0})
+
+        # Volver a separar (con --force o con otro modelo) escribe stems nuevos.
+        self._stems_for(track_id, "h")
+
+        refetched = self.db.get_stems_by_hash("h")
+        assert refetched is not None
+        self.assertIsNone(refetched.stem_gains)
+
     def test_same_hash_reupsert_or_move_keeps_id_and_stems(self) -> None:
         track_id = self.db.upsert_track(_sample_track("h", "/music/song.wav"))
         self._stems_for(track_id, "h")
