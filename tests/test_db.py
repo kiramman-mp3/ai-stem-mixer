@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +94,77 @@ class TestDatabaseManager(unittest.TestCase):
         refetched = self.db.get_stems_by_hash("hash1")
         assert refetched is not None
         self.assertEqual(refetched.stem_gains, gains)
+
+    def _stems_for(self, track_id: int, file_hash: str) -> None:
+        self.db.upsert_stems_cache(
+            StemCacheRecord(
+                track_id=track_id,
+                file_hash=file_hash,
+                model_name="htdemucs",
+                cache_dir=f"/cache/{file_hash}",
+                vocals_path=f"/cache/{file_hash}/vocals.wav",
+                drums_path=f"/cache/{file_hash}/drums.wav",
+                bass_path=f"/cache/{file_hash}/bass.wav",
+                other_path=f"/cache/{file_hash}/other.wav",
+                sample_rate=44100,
+                normalized_peak_db=-1.0,
+            )
+        )
+
+    def test_changed_file_at_same_path_keeps_id_and_drops_old_stems(self) -> None:
+        # Editar las etiquetas cambia el hash pero no la ruta.
+        old_id = self.db.upsert_track(_sample_track("old", "/music/song.wav"))
+        self._stems_for(old_id, "old")
+
+        retagged = dataclasses.replace(_sample_track("new", "/music/song.wav"), bpm=128.0)
+        new_id = self.db.upsert_track(retagged)
+
+        self.assertEqual(new_id, old_id)
+        self.assertEqual(len(self.db.list_tracks()), 1)
+        self.assertIsNone(self.db.get_track_by_hash("old"))
+        fetched = self.db.get_track_by_hash("new")
+        assert fetched is not None
+        self.assertEqual(fetched.bpm, 128.0)
+        # Los stems eran del contenido anterior: hay que volver a separar.
+        self.assertIsNone(self.db.get_stems_by_hash("old"))
+        self.assertEqual(len(self.db.list_tracks_without_stems()), 1)
+        self._stems_for(new_id, "new")
+        self.assertIsNotNone(self.db.get_stems_by_hash("new"))
+
+    def test_changed_file_matching_another_track_replaces_stale_row(self) -> None:
+        # El archivo de a.wav pasa a ser idéntico al de b.wav.
+        a_id = self.db.upsert_track(_sample_track("hash_a", "/music/a.wav"))
+        b_id = self.db.upsert_track(_sample_track("hash_b", "/music/b.wav"))
+        self._stems_for(a_id, "hash_a")
+        self._stems_for(b_id, "hash_b")
+
+        result_id = self.db.upsert_track(_sample_track("hash_b", "/music/a.wav"))
+
+        self.assertEqual(result_id, b_id)
+        self.assertEqual(len(self.db.list_tracks()), 1)
+        self.assertIsNone(self.db.get_track_by_hash("hash_a"))
+        self.assertIsNone(self.db.get_track_by_path("/music/b.wav"))
+        moved = self.db.get_track_by_path("/music/a.wav")
+        assert moved is not None
+        self.assertEqual(moved.file_hash, "hash_b")
+        self.assertIsNone(self.db.get_stems_by_hash("hash_a"))
+        kept = self.db.get_stems_by_hash("hash_b")
+        assert kept is not None
+        self.assertEqual(kept.track_id, b_id)
+
+    def test_same_hash_reupsert_or_move_keeps_id_and_stems(self) -> None:
+        track_id = self.db.upsert_track(_sample_track("h", "/music/song.wav"))
+        self._stems_for(track_id, "h")
+
+        # Mismo archivo re-analizado (p. ej. set-bpm).
+        same = dataclasses.replace(_sample_track("h", "/music/song.wav"), bpm=100.0)
+        self.assertEqual(self.db.upsert_track(same), track_id)
+        self.assertIsNotNone(self.db.get_stems_by_hash("h"))
+
+        # Mismo archivo movido a otra carpeta.
+        self.assertEqual(self.db.upsert_track(_sample_track("h", "/other/song.wav")), track_id)
+        self.assertIsNotNone(self.db.get_stems_by_hash("h"))
+        self.assertIsNone(self.db.get_track_by_path("/music/song.wav"))
 
 
 if __name__ == "__main__":
