@@ -82,27 +82,87 @@ class TestRealtimeAudioPlayer(unittest.TestCase):
         return wav
 
     def test_callback_never_reads_the_file(self) -> None:
+        import threading
+
         with tempfile.TemporaryDirectory() as tmp:
             player = RealtimeAudioPlayer(blocksize=256)
             try:
                 player.load(self._ramp_wav(tmp))
+                session = player._session
+                assert session is not None
+                callers: set[str] = set()
+                real = session.fh
+
+                class Spy:
+                    def __getattr__(self, name: str) -> object:
+                        callers.add(threading.current_thread().name)
+                        return getattr(real, name)
+
+                session.fh = Spy()
+                with player._cond:
+                    player._reset_buffer_unlocked(0)  # obliga al lector a releer vía Spy
                 _wait_buffered(player, 256)
                 player._playing = True
-                real = player._sf
-
-                class Guard:
-                    def __getattr__(self, name: str) -> object:
-                        raise AssertionError(f"el callback tocó el archivo ({name})")
-
-                with player._cond:
-                    player._sf = Guard()
                 buf = np.zeros((256, 2), dtype=np.float32)
-                player._callback(buf, 256, None, None)
+                for _ in range(20):
+                    player._callback(buf, 256, None, None)
                 self.assertGreater(float(np.max(buf)), 0.0)
-                with player._cond:
-                    player._sf = real
+                self.assertTrue(callers)
+                self.assertNotIn(threading.main_thread().name, callers)
             finally:
                 player.close()
+
+    def test_mono_file_plays_on_both_channels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "mono.wav"
+            sf.write(str(wav), np.full(4000, 0.3, dtype=np.float32), 8000, subtype="FLOAT")
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(wav)
+                player.set_volume(1.0)
+                _wait_buffered(player, 256)
+                player._playing = True
+                buf = np.zeros((256, 2), dtype=np.float32)
+                player._callback(buf, 256, None, None)
+                np.testing.assert_allclose(buf, 0.3, atol=1e-6)
+            finally:
+                player.close()
+
+    def test_end_aligned_with_chunk_is_not_an_underrun(self) -> None:
+        sr = 8000
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "aligned.wav"
+            chunk = sr // 4  # tamaño de bloque del lector con buffer_sec=1
+            sf.write(str(wav), np.full((chunk * 2, 2), 0.2, dtype=np.float32), sr,
+                     subtype="FLOAT")
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(wav)
+                _wait_buffered(player, chunk * 2)
+                player._playing = True
+                buf = np.zeros((chunk * 2 + 256, 2), dtype=np.float32)
+                player._callback(buf, len(buf), None, None)
+                self.assertFalse(player.is_playing)
+                self.assertEqual(player.underruns, 0)
+            finally:
+                player.close()
+
+    def test_reload_stops_the_old_reader_and_closes_its_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            player = RealtimeAudioPlayer(blocksize=256)
+            try:
+                player.load(self._ramp_wav(tmp))
+                old = player._session
+                assert old is not None and old.thread is not None
+                player.load(self._ramp_wav(tmp))
+                old.thread.join(timeout=2.0)
+                self.assertFalse(old.thread.is_alive())
+                self.assertTrue(old.fh.closed)
+                self.assertIsNot(player._session, old)
+                _wait_buffered(player, 256)
+            finally:
+                player.close()
+            self.assertFalse(player.is_loaded)
 
     def test_seek_plays_from_the_new_position(self) -> None:
         sr = 8000

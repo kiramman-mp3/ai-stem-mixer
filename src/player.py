@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,26 +41,40 @@ def compute_waveform_peaks(audio_path: Path | str, num_bins: int = 360) -> list[
     return peaks
 
 
+@dataclass(eq=False)
+class _Session:
+    """Un archivo abierto y su hilo lector. El lector es el dueño del archivo."""
+
+    fh: Any
+    stop: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+
+
 class RealtimeAudioPlayer:
     """Reproductor estéreo por streaming con Play/Pause, Seek instantáneo y Volumen.
 
     El callback de audio no lee del disco: un hilo lector llena un búfer en
     memoria (~`buffer_sec` por delante) y el callback solo copia de él, con un
-    lock que se mantiene microsegundos. Así un disco lento o la GUI no provocan
-    cortes. El hilo lector es el único que toca el archivo; `seek` solo fija la
-    nueva posición, vacía el búfer y sube `_generation` para que el lector
-    descarte lo que estuviera leyendo de la posición anterior.
+    lock (`_cond`) que se mantiene microsegundos. Así un disco lento o la GUI no
+    provocan cortes.
+
+    Cada archivo cargado es una `_Session`: su lector es el único que lo lee y lo
+    cierra al terminar, aunque `close()` deje de esperarlo. Un lector cuya sesión
+    ya no es la actual no toca el estado compartido. `seek` solo fija la nueva
+    posición, vacía el búfer y sube `_generation` para descartar lecturas en
+    curso. `load`, `close` y la creación del stream se serializan con
+    `_lifecycle`, que ni el callback ni el lector usan.
     """
 
     def __init__(self, blocksize: int = 2048, buffer_sec: float = 1.0) -> None:
         self._blocksize = blocksize
         self._buffer_sec = buffer_sec
+        self._lifecycle = threading.RLock()
         self._cond = threading.Condition(threading.Lock())
-        self._sf: Any = None
+        self._session: _Session | None = None
         self._stream: Any = None
         self._file_path: Path | None = None
         self._sample_rate: int = 44100
-        self._channels: int = 2
         self._total_frames: int = 0
         self._frame_pos: int = 0
         self._playing: bool = False
@@ -75,8 +90,6 @@ class RealtimeAudioPlayer:
         self._underruns: int = 0
         # Hubo datos desde el último salto: un búfer vacío ya es un corte real.
         self._primed: bool = False
-        self._reader: threading.Thread | None = None
-        self._closing: bool = False
 
     @property
     def is_playing(self) -> bool:
@@ -91,7 +104,7 @@ class RealtimeAudioPlayer:
     @property
     def is_loaded(self) -> bool:
         with self._cond:
-            return self._sf is not None
+            return self._session is not None
 
     @property
     def duration_sec(self) -> float:
@@ -122,7 +135,12 @@ class RealtimeAudioPlayer:
 
     @property
     def underruns(self) -> int:
-        """Veces que el búfer se vació al reproducir (sin contar el arranque tras un salto)."""
+        """Callbacks que encontraron el búfer vacío en plena reproducción.
+
+        No cuenta el arranque tras `load` o `seek` (el búfer aún no se llenó) ni
+        el final del archivo. Mide la inanición del búfer en memoria, no los
+        underflows del driver de audio.
+        """
         with self._cond:
             return self._underruns
 
@@ -138,23 +156,25 @@ class RealtimeAudioPlayer:
         if not path.is_file():
             raise FileNotFoundError(f"Archivo de audio no encontrado: {path}")
 
-        self.close()
-        with self._cond:
-            fh = sf.SoundFile(str(path), mode="r")
-            self._sf = fh
-            self._file_path = path
-            self._sample_rate = int(fh.samplerate)
-            self._channels = min(2, max(1, int(fh.channels)))
-            self._total_frames = len(fh)
-            self._playing = False
-            self._paused = False
-            self._live_rms = 0.0
-            self._underruns = 0
-            self._closing = False
-            self._reset_buffer_unlocked(0)
-            self._reader = threading.Thread(target=self._reader_loop, daemon=True)
-            self._reader.start()
-            return self._duration_unlocked()
+        with self._lifecycle:
+            self.close()
+            session = _Session(sf.SoundFile(str(path), mode="r"))
+            with self._cond:
+                self._session = session
+                self._file_path = path
+                self._sample_rate = int(session.fh.samplerate)
+                self._total_frames = len(session.fh)
+                self._playing = False
+                self._paused = False
+                self._live_rms = 0.0
+                self._underruns = 0
+                self._reset_buffer_unlocked(0)
+                duration = self._duration_unlocked()
+            session.thread = threading.Thread(
+                target=self._reader_loop, args=(session,), daemon=True
+            )
+            session.thread.start()
+            return duration
 
     # ------------------------------------------------------------ hilo lector
     def _reset_buffer_unlocked(self, frame: int) -> None:
@@ -167,53 +187,69 @@ class RealtimeAudioPlayer:
         self._generation += 1
         self._cond.notify_all()
 
-    def _fill_buffer(self) -> bool:
-        """Lee un bloque del archivo al búfer. Devuelve False si no hacía falta leer."""
+    def _needs_data_unlocked(self, session: _Session) -> bool:
+        target = int(self._buffer_sec * self._sample_rate)
+        return (
+            session is self._session
+            and not session.stop.is_set()
+            and not self._eof
+            and self._buffered < target
+        )
+
+    def _fill_buffer(self, session: _Session) -> bool:
+        """Lee un bloque de `session` al búfer. Devuelve False si no hacía falta leer."""
         with self._cond:
-            fh = self._sf
-            target = int(self._buffer_sec * self._sample_rate)
-            if fh is None or self._closing or self._eof or self._buffered >= target:
+            if not self._needs_data_unlocked(session):
                 return False
             generation = self._generation
             position = self._read_pos
-            chunk = max(self._blocksize, target // 4)
+            chunk = max(self._blocksize, int(self._buffer_sec * self._sample_rate) // 4)
 
-        # Fuera del lock: solo este hilo toca el archivo.
-        if fh.tell() != position:
-            fh.seek(position)
-        data = fh.read(chunk, dtype="float32", always_2d=True)
+        # Fuera del lock: solo el lector de esta sesión toca su archivo.
+        try:
+            fh = session.fh
+            if fh.tell() != position:
+                fh.seek(position)
+            data = fh.read(chunk, dtype="float32", always_2d=True)
+        except Exception as exc:  # un archivo dañado no debe colgar la reproducción
+            logger.warning("Error leyendo audio para reproducir: %s", exc)
+            with self._cond:
+                if session is self._session and generation == self._generation:
+                    self._eof = True
+            return True
         if data.shape[1] == 1:
             data = np.repeat(data, 2, axis=1)
         elif data.shape[1] > 2:
             data = data[:, :2]
 
         with self._cond:
-            if generation != self._generation or self._closing:
-                return True  # hubo un seek mientras se leía: se descarta
+            if session is not self._session or generation != self._generation:
+                return True  # cambió el archivo o hubo un seek: se descarta
             if len(data):
                 self._chunks.append(np.ascontiguousarray(data))
                 self._buffered += len(data)
                 self._read_pos += len(data)
                 self._primed = True
-            if len(data) < chunk:
+            if len(data) < chunk or self._read_pos >= self._total_frames:
                 self._eof = True
             return True
 
-    def _reader_loop(self) -> None:
-        while True:
-            with self._cond:
-                if self._closing:
-                    return
-            try:
-                if self._fill_buffer():
+    def _reader_loop(self, session: _Session) -> None:
+        try:
+            while not session.stop.is_set():
+                if self._fill_buffer(session):
                     continue
-            except Exception as exc:  # un archivo dañado no debe colgar la GUI
-                logger.warning("Error leyendo audio para reproducir: %s", exc)
                 with self._cond:
-                    self._eof = True
-            with self._cond:
-                if not self._closing:
-                    self._cond.wait(timeout=0.05)
+                    # Predicado y espera bajo el mismo lock: no se pierden avisos.
+                    while not session.stop.is_set() and not self._needs_data_unlocked(session):
+                        if session is not self._session:
+                            return
+                        self._cond.wait(timeout=0.25)
+        finally:
+            try:
+                session.fh.close()
+            except Exception:
+                pass
 
     # --------------------------------------------------------------- callback
     def _callback(
@@ -224,7 +260,7 @@ class RealtimeAudioPlayer:
         _status: Any,
     ) -> None:
         with self._cond:
-            if self._sf is None or not self._playing or self._paused:
+            if self._session is None or not self._playing or self._paused:
                 outdata.fill(0.0)
                 self._live_rms = 0.0
                 return
@@ -256,28 +292,48 @@ class RealtimeAudioPlayer:
             self._cond.notify_all()
 
     def _ensure_stream(self) -> None:
-        if self._stream is not None:
-            return
-        import sounddevice as sd
+        """Abre el stream de salida una vez por archivo (serializado con `load`/`close`)."""
+        with self._lifecycle:
+            with self._cond:
+                if self._stream is not None or self._session is None:
+                    return
+                session = self._session
+                sample_rate = self._sample_rate
+            import sounddevice as sd
 
-        self._stream = sd.OutputStream(
-            samplerate=self._sample_rate,
-            channels=2,
-            dtype="float32",
-            blocksize=self._blocksize,
-            callback=self._callback,
-        )
-        self._stream.start()
+            stream = sd.OutputStream(
+                samplerate=sample_rate,
+                channels=2,
+                dtype="float32",
+                blocksize=self._blocksize,
+                callback=self._callback,
+            )
+            stream.start()
+            with self._cond:
+                if self._session is session:
+                    self._stream = stream
+                    return
+            stream.close()
+
+    def _start_playing(self) -> None:
+        """Marca la reproducción y abre el stream; si el stream falla, no queda 'sonando'."""
+        try:
+            self._ensure_stream()
+        except Exception:
+            with self._cond:
+                self._playing = False
+                self._paused = False
+            raise
 
     def play(self) -> None:
         with self._cond:
-            if self._sf is None:
+            if self._session is None:
                 return
             if self._frame_pos >= self._total_frames:
                 self._reset_buffer_unlocked(0)
             self._playing = True
             self._paused = False
-        self._ensure_stream()
+        self._start_playing()
 
     def pause(self) -> None:
         with self._cond:
@@ -287,7 +343,7 @@ class RealtimeAudioPlayer:
     def toggle_pause(self) -> bool:
         """Alterna entre reproducir y pausar. Retorna True si queda reproduciendo."""
         with self._cond:
-            if self._sf is None:
+            if self._session is None:
                 return False
             if self._playing and not self._paused:
                 self._paused = True
@@ -296,13 +352,13 @@ class RealtimeAudioPlayer:
                 self._reset_buffer_unlocked(0)
             self._playing = True
             self._paused = False
-        self._ensure_stream()
+        self._start_playing()
         return True
 
     def seek(self, target_sec: float) -> float:
         """Salta a `target_sec`; el lector rellena el búfer desde ahí."""
         with self._cond:
-            if self._sf is None or self._sample_rate <= 0:
+            if self._session is None or self._sample_rate <= 0:
                 return 0.0
             max_frame = max(0, self._total_frames - 1)
             frame = max(0, min(max_frame, int(target_sec * self._sample_rate)))
@@ -314,35 +370,32 @@ class RealtimeAudioPlayer:
             self._playing = False
             self._paused = False
             self._live_rms = 0.0
-            if self._sf is not None:
+            if self._session is not None:
                 self._reset_buffer_unlocked(0)
 
     def close(self) -> None:
-        # Primero el stream (deja de llamar al callback) y el lector; luego el archivo.
-        with self._cond:
-            self._playing = False
-            self._paused = False
-            self._live_rms = 0.0
-            self._closing = True
-            self._cond.notify_all()
-            stream, reader = self._stream, self._reader
-            self._stream, self._reader = None, None
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception as exc:
-                logger.debug("Error cerrando stream audio: %s", exc)
-        if reader is not None and reader is not threading.current_thread():
-            reader.join(timeout=2.0)
-        with self._cond:
-            if self._sf is not None:
-                try:
-                    self._sf.close()
-                except Exception:
-                    pass
-                self._sf = None
-            self._chunks.clear()
-            self._buffered = 0
-            self._frame_pos = 0
-            self._total_frames = 0
+        """Para el stream y el lector. El archivo lo cierra su propio lector al salir."""
+        with self._lifecycle:
+            with self._cond:
+                session, stream = self._session, self._stream
+                self._session, self._stream = None, None
+                self._playing = False
+                self._paused = False
+                self._live_rms = 0.0
+                self._chunks.clear()
+                self._buffered = 0
+                self._frame_pos = 0
+                self._total_frames = 0
+                if session is not None:
+                    session.stop.set()
+                self._cond.notify_all()
+            if stream is not None:
+                for action in (stream.stop, stream.close):
+                    try:
+                        action()
+                    except Exception as exc:
+                        logger.debug("Error cerrando stream audio: %s", exc)
+            if session is not None and session.thread is not None:
+                if session.thread is not threading.current_thread():
+                    # Si no termina a tiempo (disco lento), cerrará él su archivo.
+                    session.thread.join(timeout=2.0)
