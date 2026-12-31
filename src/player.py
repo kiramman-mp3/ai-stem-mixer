@@ -158,22 +158,34 @@ class RealtimeAudioPlayer:
 
         with self._lifecycle:
             self.close()
-            session = _Session(sf.SoundFile(str(path), mode="r"))
+            fh = sf.SoundFile(str(path), mode="r")
+            try:
+                sample_rate, total_frames = int(fh.samplerate), len(fh)
+            except Exception:
+                fh.close()
+                raise
+            session = _Session(fh)
+            session.thread = threading.Thread(
+                target=self._reader_loop, args=(session,), daemon=True
+            )
             with self._cond:
                 self._session = session
                 self._file_path = path
-                self._sample_rate = int(session.fh.samplerate)
-                self._total_frames = len(session.fh)
+                self._sample_rate = sample_rate
+                self._total_frames = total_frames
                 self._playing = False
                 self._paused = False
                 self._live_rms = 0.0
                 self._underruns = 0
                 self._reset_buffer_unlocked(0)
                 duration = self._duration_unlocked()
-            session.thread = threading.Thread(
-                target=self._reader_loop, args=(session,), daemon=True
-            )
-            session.thread.start()
+            try:
+                session.thread.start()
+            except Exception:
+                with self._cond:
+                    self._session = None
+                fh.close()
+                raise
             return duration
 
     # ------------------------------------------------------------ hilo lector
@@ -188,7 +200,7 @@ class RealtimeAudioPlayer:
         self._cond.notify_all()
 
     def _needs_data_unlocked(self, session: _Session) -> bool:
-        target = int(self._buffer_sec * self._sample_rate)
+        target = max(self._blocksize, int(self._buffer_sec * self._sample_rate))
         return (
             session is self._session
             and not session.stop.is_set()
@@ -308,7 +320,11 @@ class RealtimeAudioPlayer:
                 blocksize=self._blocksize,
                 callback=self._callback,
             )
-            stream.start()
+            try:
+                stream.start()
+            except Exception:
+                stream.close()
+                raise
             with self._cond:
                 if self._session is session:
                     self._stream = stream
@@ -353,7 +369,7 @@ class RealtimeAudioPlayer:
             self._playing = True
             self._paused = False
         self._start_playing()
-        return True
+        return self.is_playing
 
     def seek(self, target_sec: float) -> float:
         """Salta a `target_sec`; el lector rellena el búfer desde ahí."""
