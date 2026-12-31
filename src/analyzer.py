@@ -24,52 +24,9 @@ from src.config import (
     SUPPORTED_AUDIO_EXTENSIONS,
 )
 from src.db import DatabaseManager, TrackMetadata
+from src.key_detection import estimate_key
 
 logger = logging.getLogger(__name__)
-
-# Perfiles tonales de Krumhansl-Schmuckler (C, C#, D, D#, E, F, F#, G, G#, A, A#, B)
-_MAJOR_PROFILE = np.array(
-    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
-    dtype=np.float64,
-)
-_MINOR_PROFILE = np.array(
-    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
-    dtype=np.float64,
-)
-
-_PITCH_CLASSES: tuple[str, ...] = (
-    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
-)
-
-_CAMELOT_MAJOR: dict[str, str] = {
-    "B": "1B",
-    "F#": "2B",
-    "C#": "3B",
-    "Ab": "4B",
-    "Eb": "5B",
-    "Bb": "6B",
-    "F": "7B",
-    "C": "8B",
-    "G": "9B",
-    "D": "10B",
-    "A": "11B",
-    "E": "12B",
-}
-
-_CAMELOT_MINOR: dict[str, str] = {
-    "Ab": "1A",
-    "Eb": "2A",
-    "Bb": "3A",
-    "F": "4A",
-    "C": "5A",
-    "G": "6A",
-    "D": "7A",
-    "A": "8A",
-    "E": "9A",
-    "B": "10A",
-    "F#": "11A",
-    "C#": "12A",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,34 +69,8 @@ def discover_audio_files(
 
 
 def estimate_key_from_chroma(chroma_mean: np.ndarray) -> tuple[str, str]:
-    """Estima la tonalidad musical y su código Camelot desde un vector chroma de 12 bins."""
-    chroma = np.asarray(chroma_mean, dtype=np.float64).reshape(12)
-    if np.allclose(chroma, 0.0):
-        return "C major", "8B"
-
-    chroma_norm = (chroma - chroma.mean()) / (chroma.std() + 1e-12)
-    best_corr = -np.inf
-    best_key = "C major"
-    best_camelot = "8B"
-
-    for shift, pitch in enumerate(_PITCH_CLASSES):
-        rotated = np.roll(chroma_norm, -shift)
-
-        major_norm = (_MAJOR_PROFILE - _MAJOR_PROFILE.mean()) / _MAJOR_PROFILE.std()
-        major_corr = float(np.dot(rotated, major_norm) / 12.0)
-        if major_corr > best_corr:
-            best_corr = major_corr
-            best_key = f"{pitch} major"
-            best_camelot = _CAMELOT_MAJOR[pitch]
-
-        minor_norm = (_MINOR_PROFILE - _MINOR_PROFILE.mean()) / _MINOR_PROFILE.std()
-        minor_corr = float(np.dot(rotated, minor_norm) / 12.0)
-        if minor_corr > best_corr:
-            best_corr = minor_corr
-            best_key = f"{pitch} minor"
-            best_camelot = _CAMELOT_MINOR[pitch]
-
-    return best_key, best_camelot
+    """Tonalidad y código Camelot desde un vector chroma medio (perfil Krumhansl)."""
+    return estimate_key(chroma_mean, "krumhansl")
 
 
 def normalize_bpm(bpm: float, min_bpm: float = MIN_BPM, max_bpm: float = MAX_BPM) -> float:
