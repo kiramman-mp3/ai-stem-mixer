@@ -77,7 +77,7 @@ Capturas generadas con la app en local y una biblioteca sintética de ejemplo (`
 * **Interfaz nítida en pantallas con escalado**: el proceso se declara *DPI-aware* en Windows y todas las medidas se escalan con los DPI reales, así que no se ve borrosa al 125 % o 150 %.
 * **Reproductor con doble deck**: portadas embebidas (`FLAC`/`MP3`), waveform interactivo con las transiciones resaltadas, `Play/Pause`, saltos de ±15 s, salto a la siguiente transición, volumen, reordenamiento manual y previsualización de un cruce.
 * **Ventana dedicada de monitoreo neuronal**: visualiza en tiempo real la arquitectura `htdemucs`, gráficos de uso de `CPU`, `RAM` y `GPU` (`VRAM`), medidores VU reales por stem y la sugerencia de `DeepDJTransitionNet`.
-* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet` del monitor) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares que no vio. Con 107 pares de la biblioteca de prueba gana (0,504 frente a 0,480).
+* **Red entrenada con transiciones reales**: `train-brain` (o el botón `Entrenar DeepDJNet` del monitor) renderiza las cuatro estrategias largas en pares de tu biblioteca, las puntúa y ajusta la red; solo puede decidir si gana a las reglas en pares cuyas canciones no oyó. Con 107 pares de la biblioteca de prueba todavía no gana (0,450 frente a 0,456), así que deciden las reglas.
 * **Exportación a Rekordbox**: BPM, rejilla, tonalidad, cuatro Hot Cues (intro, mix in, mix out, outro) y la playlist ordenada en un XML importable.
 * **Exportación a Serato sin tocar la biblioteca**: copia las canciones `FLAC`/`MP3` a una carpeta nueva, numeradas en el orden del set, y escribe solo en las copias los Hot Cues y la rejilla en el formato de etiquetas de Serato.
 * **Limpieza de archivos regenerables**: las previsualizaciones de la GUI van a una carpeta temporal que se vacía al cerrar, y `clean` borra las antiguas y los stems huérfanos.
@@ -325,8 +325,12 @@ La red también predice el punto del bass swap, la profundidad del ducking y la 
 | :--- | :---: | :---: | :---: | :--- |
 | 40 pares | 0,439 | 0,438 | 0,497 | Empate: no validada |
 | 107 pares, con fase por bombos | 0,504 | 0,480 | 0,556 | Gana: validada |
+| 107 pares, métricas v2, pares al azar | 0,476 | 0,456 | 0,513 | Gana: validada |
+| 107 pares, métricas v2, sin las canciones de cada par | 0,450 | 0,456 | 0,513 | Pierde: no validada |
 
-Puntuación media de `TransitionQuality.score` con validación cruzada de 5 particiones (más alto es mejor).
+Puntuación media de `TransitionQuality.score` en pares no vistos (más alto es mejor). Las tres primeras filas repartían los pares al azar en 5 particiones, así que la red ya había oído las canciones del par por otros pares. Con la misma medición, al dejar fuera esas canciones la red pierde frente a las reglas: la ventaja anterior era memoria de las canciones, no criterio. Las métricas v2 son las del limitador con techo de −1 dBFS.
+
+En esa misma medición, los parámetros de la red mejoran `bass_swap` (+0,064 de media en 107 pares) y casi no cambian `stem_swap` ni `acapella_out`. En las estrategias que elegiría la red ganan por solo 0,005 (88 pares), por debajo del margen de 0,01, así que tampoco se usan.
 
 ### Persistencia en SQLite (`src/db.py`)
 
@@ -350,7 +354,7 @@ Puntuación media de `TransitionQuality.score` con validación cruzada de 5 part
 - [x] Métricas objetivas por transición e informe JSON.
 - [x] Beatmatching medido sobre el audio y fase alineada por bombos (de 176 a 24 ms en el peor par medido).
 - [x] `drum_roll_cut` con loop de batería de 4 compases y redoble.
-- [x] `DeepDJTransitionNet` entrenada con transiciones reales y validada (0,504 frente a 0,480 de las reglas).
+- [x] `DeepDJTransitionNet` entrenada con transiciones reales; con la validación sin las canciones de cada par aún no gana a las reglas (0,450 frente a 0,456).
 - [x] Separación acelerada en GPU Intel con OpenVINO.
 - [x] Exportación a Rekordbox XML y a Serato en copias etiquetadas.
 - [x] Interfaz guiada en cuatro pasos, pestaña de Ajustes, tutorial del primer inicio y renderizado nítido con escalado de pantalla.
