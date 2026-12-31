@@ -17,7 +17,7 @@ from src.brain_training import (
     collect_samples,
     compare_params,
     cross_validate,
-    song_folds,
+    held_out_picks,
     train_on_real,
 )
 from src.dj_brain import STRATEGY_ORDER, STRATEGY_TO_IDX, DJBrainService
@@ -74,15 +74,16 @@ class TestBrainTraining(unittest.TestCase):
             for i in range(30)
         ]
         feats = torch.from_numpy(np.stack([s.seq.reshape(-1) for s in samples]))
-        net, rules, oracle = cross_validate(feats, samples, folds=5)
+        evaluated, net, rules, oracle = cross_validate(feats, samples)
+        self.assertEqual(evaluated, 30)
         self.assertAlmostEqual(rules, 0.5, places=4)
         self.assertAlmostEqual(oracle, 0.9, places=4)
         self.assertGreater(net, 0.85)
 
-    def test_song_folds_never_test_on_songs_seen_in_training(self) -> None:
+    def test_held_out_pairs_never_share_songs_with_their_training(self) -> None:
         import torch
 
-        from src.brain_training import _songs, out_of_fold_picks
+        from src import brain_training
 
         rng = np.random.default_rng(4)
         songs = [f"s{i}" for i in range(12)]
@@ -91,17 +92,43 @@ class TestBrainTraining(unittest.TestCase):
             a, b = songs[i % 12], songs[(i * 5 + 1) % 12]
             x = _sample(i, "bass_swap", "bass_swap", rng)
             samples.append(dataclasses.replace(x, key=f"{a}:{b}:16:q2"))
-        folds = song_folds(samples, 4)
-        self.assertEqual(sorted(np.concatenate(folds).tolist()), list(range(30)))
-        for test in folds:
-            held = {song for i in test for song in _songs(samples[i])}
-            train = [x for x in samples if not held.intersection(_songs(x))]
-            self.assertTrue(all(not held.intersection(_songs(x)) for x in train))
-
         feats = torch.from_numpy(np.stack([x.seq.reshape(-1) for x in samples]))
-        picked, net, rules, _ = out_of_fold_picks(feats, samples, 4)
-        self.assertEqual(picked.shape, (30,))
-        self.assertAlmostEqual(rules, 0.9, places=4)
+
+        def rows_of(block: torch.Tensor) -> list[int]:
+            return [i for i in range(len(samples)) if any(torch.equal(r, feats[i]) for r in block)]
+
+        trained_on: dict[int, list[int]] = {}  # id(head) -> pares de entrenamiento
+        tested: list[tuple[int, list[int]]] = []  # (id(head), pares elegidos)
+        real_fit, real_choose = brain_training.fit_head, brain_training._choose
+
+        def fit_spy(train_feats: torch.Tensor, *args: object, **kwargs: object) -> object:
+            head = real_fit(train_feats, *args, **kwargs)
+            trained_on[id(head)] = rows_of(train_feats)
+            return head
+
+        def choose_spy(head: object, test_feats: torch.Tensor, scores: np.ndarray) -> object:
+            tested.append((id(head), rows_of(test_feats)))
+            return real_choose(head, test_feats, scores)
+
+        with patch.object(brain_training, "fit_head", fit_spy), patch.object(
+            brain_training, "_choose", choose_spy
+        ):
+            picked, evaluated = held_out_picks(feats, samples)
+        self.assertTrue(evaluated.all())
+        self.assertTrue((picked >= 0).all())
+        self.assertEqual(len(tested), len(samples))
+        for head_id, test_rows in tested:
+            train_songs = {
+                song for j in trained_on[head_id] for song in brain_training._songs(samples[j])
+            }
+            for i in test_rows:
+                self.assertFalse(set(brain_training._songs(samples[i])) & train_songs)
+
+        # Si todos los pares comparten una canción, no hay nada independiente.
+        hub = [dataclasses.replace(x, key=f"hub:s{i}:16:q2") for i, x in enumerate(samples)]
+        _, none = held_out_picks(feats, hub)
+        self.assertFalse(none.any())
+        self.assertEqual(cross_validate(feats, hub)[0], 0)
 
     def test_train_on_real_saves_report_and_gates_brain_decides(self) -> None:
         rng = np.random.default_rng(1)
@@ -109,7 +136,7 @@ class TestBrainTraining(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             service = DJBrainService(weights_path=Path(tmp) / "brain.pt")
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
-            report = train_on_real(service, samples, folds=3)
+            report = train_on_real(service, samples)
             # Las reglas ya aciertan siempre: la red no puede ganarles.
             self.assertFalse(report.validated)
             self.assertFalse(service.validated)
@@ -184,7 +211,7 @@ class TestBrainTraining(unittest.TestCase):
             # filter_sweep no usa parámetros: no cuenta para la comparación.
             sweep = np.full(12, STRATEGY_TO_IDX["filter_sweep"])
             self.assertEqual(compare_params(service, better, sweep)[0], 0)
-            report = train_on_real(service, better, folds=3)
+            report = train_on_real(service, better)
             self.assertTrue(report.params_validated)
             self.assertTrue(service.params_validated)
             self.assertIn("solo con la red validada", report.summary)  # la red no ganó
@@ -202,8 +229,8 @@ class TestBrainTraining(unittest.TestCase):
             self.assertFalse(off.brain_params)
 
             worse = [with_params(x, -0.05) for x in base]
-            self.assertFalse(train_on_real(service, worse, folds=3).params_validated)
-            unmeasured = train_on_real(service, base, folds=3)
+            self.assertFalse(train_on_real(service, worse).params_validated)
+            unmeasured = train_on_real(service, base)
             self.assertEqual(unmeasured.params_pairs, 0)
             self.assertFalse(unmeasured.params_validated)
             self.assertIn("sin medir", unmeasured.summary)
@@ -217,7 +244,7 @@ class TestBrainTraining(unittest.TestCase):
             weights = Path(tmp) / "brain.pt"
             service = DJBrainService(weights_path=weights)
             service.train_curriculum(epochs=1, num_samples=64, batch_size=32)
-            train_on_real(service, samples, folds=3)
+            train_on_real(service, samples)
             meta = json.loads(service.metadata_path.read_text(encoding="utf-8"))
             service.metadata_path.write_text(
                 json.dumps(dict(meta, validated=True)), encoding="utf-8"

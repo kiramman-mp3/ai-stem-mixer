@@ -131,9 +131,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_TRANSITION_BARS,
         help=f"Compases de las transiciones medidas (por defecto {DEFAULT_TRANSITION_BARS}).",
     )
-    train_cmd.add_argument(
-        "--folds", type=int, default=5, help="Particiones de la validación cruzada."
-    )
 
     rb_cmd = subparsers.add_parser(
         "export-rekordbox",
@@ -342,7 +339,12 @@ def write_quality_report(result: MixRenderResult, path: Path) -> None:
 
 def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     """Ejecuta `train-brain`: mide pares reales, valida y guarda la red."""
-    from src.brain_training import choose_pairs, collect_samples, train_on_real
+    from src.brain_training import (
+        MIN_TRAINING_PAIRS,
+        choose_pairs,
+        collect_samples,
+        train_on_real,
+    )
     from src.dj_brain import DJBrainService
 
     tracks = [t for t in db.list_tracks() if stems_exist_on_disk(db.get_stems_by_hash(t.file_hash))]
@@ -358,13 +360,13 @@ def handle_train_brain(args: argparse.Namespace, db: DatabaseManager) -> int:
     samples = collect_samples(
         mixer, pairs, cache, on_progress=lambda m: print(f"  {m}"), brain=service
     )
-    if len(samples) < args.folds:
+    if len(samples) < MIN_TRAINING_PAIRS:
         print(
-            f"Error: solo se midieron {len(samples)} pares; hacen falta {args.folds}.",
+            f"Error: solo se midieron {len(samples)} pares; hacen falta {MIN_TRAINING_PAIRS}.",
             file=sys.stderr,
         )
         return 1
-    report = train_on_real(service, samples, folds=args.folds, on_progress=print)
+    report = train_on_real(service, samples, on_progress=print)
     print(f"[train-brain] {report.summary}")
     print(f"[train-brain] Pesos e informe en {service.weights_path} y {service.metadata_path}")
     return 0
