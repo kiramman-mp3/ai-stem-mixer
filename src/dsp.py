@@ -56,12 +56,22 @@ def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
     return arr[:2]
 
 
+class TimeStretchUnavailableError(RuntimeError):
+    """No hay ningún motor de time-stretch que conserve el tono."""
+
+
 def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.ndarray:
-    """Ajusta el tempo sin cambiar el tono (Rubber Band vía `pedalboard`, con fallbacks)."""
+    """Ajusta el tempo sin cambiar el tono (Rubber Band vía `pedalboard` o `pyrubberband`).
+
+    Si ningún motor funciona lanza `TimeStretchUnavailableError`. No se recurre a
+    remuestrear: eso cambia el tono (como el pitch fader sin key lock) y la
+    canción entraría desafinada respecto a la otra.
+    """
     stereo = _ensure_stereo(audio)
     if abs(rate - 1.0) < 1e-4 or stereo.shape[1] == 0:
         return stereo
 
+    errors: list[str] = []
     try:
         import pedalboard
 
@@ -79,6 +89,7 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
         return _ensure_stereo(stretched)
     except Exception as exc:  # pragma: no cover - depende de la build de pedalboard
         logger.warning("pedalboard.time_stretch no disponible (%s).", exc)
+        errors.append(f"pedalboard: {exc}")
 
     if shutil.which("rubberband") is not None:
         try:
@@ -87,16 +98,17 @@ def time_stretch_stem(audio: np.ndarray, sample_rate: int, rate: float) -> np.nd
             stretched = pyrb.time_stretch(stereo.T, sample_rate, rate)
             return _ensure_stereo(stretched.T)
         except Exception as exc:
-            logger.warning("pyrubberband falló (%s), usando resampling limpio.", exc)
+            logger.warning("pyrubberband falló (%s).", exc)
+            errors.append(f"pyrubberband: {exc}")
+    else:
+        errors.append("pyrubberband: no se encontró el ejecutable `rubberband`")
 
-    # Resampling lineal de alta precisión (como pitch fader de CDJ/tornamesa: 0 artefactos)
-    n_in = stereo.shape[1]
-    n_out = max(1, int(round(n_in / rate)))
-    x_old = np.arange(n_in, dtype=np.float64)
-    x_new = np.linspace(0.0, n_in - 1, n_out, dtype=np.float64)
-    left = np.interp(x_new, x_old, stereo[0]).astype(np.float32)
-    right = np.interp(x_new, x_old, stereo[1]).astype(np.float32)
-    return np.vstack([left, right])
+    raise TimeStretchUnavailableError(
+        "No se pudo ajustar el tempo sin cambiar el tono ("
+        + "; ".join(errors)
+        + "). Reinstala las dependencias con `pip install -r requirements.txt` "
+        "o instala Rubber Band (`rubberband`) y vuelve a intentarlo."
+    )
 
 
 def apply_tempo_ramp(
@@ -123,7 +135,9 @@ def apply_tempo_ramp(
             transient_mode="crisp",
         )
         return _ensure_stereo(ramped)
-    except Exception:
+    except Exception as exc:
+        # Sin rampa variable: tempo medio constante (sigue conservando el tono).
+        logger.warning("Rampa de tempo no disponible (%s); uso el tempo medio.", exc)
         avg_rate = 0.5 * (start_rate + end_rate)
         return time_stretch_stem(stereo, sample_rate, avg_rate)
 
