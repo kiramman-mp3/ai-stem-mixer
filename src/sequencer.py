@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
+
 from src.config import BEATMATCH_TOLERANCE
 from src.db import TrackMetadata
 
@@ -121,72 +123,83 @@ def evaluate_transition(track_a: TrackMetadata, track_b: TrackMetadata) -> Trans
     )
 
 
-def _greedy_path_from_start(
-    start_idx: int,
-    edge_matrix: list[list[TransitionEdge | None]],
-) -> tuple[list[int], float]:
-    """Construye un camino por vecino más cercano desde `start_idx`."""
+def _cost_matrix(edge_matrix: list[list[TransitionEdge | None]]) -> np.ndarray:
+    """Costes de las aristas en una matriz `(n, n)`; la diagonal no se usa."""
     n = len(edge_matrix)
-    visited = [False] * n
-    order = [start_idx]
-    visited[start_idx] = True
-    total_cost = 0.0
+    costs = np.full((n, n), np.inf, dtype=np.float64)
+    for i, row in enumerate(edge_matrix):
+        for j, edge in enumerate(row):
+            if edge is not None:
+                costs[i, j] = edge.cost
+    return costs
 
+
+def _greedy_path_from_start(start_idx: int, costs: np.ndarray) -> tuple[list[int], float]:
+    """Construye un camino por vecino más cercano desde `start_idx`."""
+    n = costs.shape[0]
+    visited = np.zeros(n, dtype=bool)
+    visited[start_idx] = True
+    order = [start_idx]
+    total_cost = 0.0
     current = start_idx
     for _ in range(n - 1):
-        best_next = -1
-        best_cost = float("inf")
-        for candidate in range(n):
-            if visited[candidate]:
-                continue
-            edge = edge_matrix[current][candidate]
-            assert edge is not None
-            if edge.cost < best_cost:
-                best_cost = edge.cost
-                best_next = candidate
-        order.append(best_next)
+        row = np.where(visited, np.inf, costs[current])
+        best_next = int(np.argmin(row))
+        total_cost += float(row[best_next])
         visited[best_next] = True
-        total_cost += best_cost
+        order.append(best_next)
         current = best_next
-
     return order, total_cost
+
+
+def _path_cost(order: list[int], costs: np.ndarray) -> float:
+    idx = np.asarray(order, dtype=np.intp)
+    if idx.size < 2:
+        return 0.0
+    return float(costs[idx[:-1], idx[1:]].sum())
 
 
 def _refine_two_opt(
     order: list[int],
-    edge_matrix: list[list[TransitionEdge | None]],
+    costs: np.ndarray,
     lock_start: bool = False,
 ) -> list[int]:
-    """Refinamiento local 2-opt para reducir el coste total del camino abierto."""
+    """Refinamiento local 2-opt para reducir el coste total del camino abierto.
+
+    Invertir el tramo `[i, j]` cambia las dos aristas de sus bordes y el sentido
+    de todas las de dentro (los costes no son del todo simétricos). Con sumas
+    prefijas de los costes en ambos sentidos, la mejora de todas las inversiones
+    `(i, j)` sale en una sola matriz de numpy; en cada pasada se aplica la mejor,
+    hasta que ninguna mejore.
+    """
     n = len(order)
-    if n < 4:
-        return order
+    # Con costes asimétricos, invertir ayuda incluso con 2 o 3 pistas.
+    if n < 2:
+        return list(order)
 
-    def path_cost(seq: list[int]) -> float:
-        total = 0.0
-        for i in range(len(seq) - 1):
-            edge = edge_matrix[seq[i]][seq[i + 1]]
-            assert edge is not None
-            total += edge.cost
-        return total
-
-    best = list(order)
-    best_cost = path_cost(best)
-    improved = True
+    best = np.asarray(order, dtype=np.int64)
+    rows = np.arange(n)[:, None]
+    cols = np.arange(n)[None, :]
     start_i = 1 if lock_start else 0
-
-    while improved:
-        improved = False
-        for i in range(start_i, n - 1):
-            for j in range(i + 1, n):
-                end = j + 1
-                candidate = best[:i] + list(reversed(best[i:end])) + best[end:]
-                cand_cost = path_cost(candidate)
-                if cand_cost + 1e-9 < best_cost:
-                    best = candidate
-                    best_cost = cand_cost
-                    improved = True
-    return best
+    valid = (cols > rows) & (rows >= start_i)
+    while True:
+        ordered = costs[np.ix_(best, best)]  # ordered[a, b] = coste de best[a] -> best[b]
+        fwd = np.diagonal(ordered, offset=1)
+        rev = np.diagonal(ordered, offset=-1)
+        pf = np.concatenate([[0.0], np.cumsum(fwd)])
+        pr = np.concatenate([[0.0], np.cumsum(rev)])
+        delta = (pr[None, :] - pr[:, None]) - (pf[None, :] - pf[:, None])
+        # Borde izquierdo: prev -> i pasa a prev -> j (solo si i > 0).
+        delta[1:, :] += ordered[:-1, :] - fwd[:, None]
+        # Borde derecho: j -> next pasa a i -> next (solo si j < n - 1).
+        delta[:, :-1] += ordered[:, 1:] - fwd[None, :]
+        delta = np.where(valid, delta, np.inf)
+        flat = int(np.argmin(delta))
+        i, j = divmod(flat, n)
+        if delta[i, j] >= -1e-9:
+            break
+        best[i:j + 1] = best[i:j + 1][::-1].copy()
+    return [int(x) for x in best]
 
 
 class PlaylistSequencer:
@@ -222,14 +235,12 @@ class PlaylistSequencer:
 
         best_order: list[int] = []
         best_total_cost = float("inf")
+        costs = _cost_matrix(edge_matrix)
 
         for start_idx in candidate_starts:
-            greedy_order, _ = _greedy_path_from_start(start_idx, edge_matrix)
-            refined = _refine_two_opt(greedy_order, edge_matrix, lock_start=lock_start)
-            cost = sum(
-                edge_matrix[refined[k]][refined[k + 1]].cost  # type: ignore[union-attr]
-                for k in range(n - 1)
-            )
+            greedy_order, _ = _greedy_path_from_start(start_idx, costs)
+            refined = _refine_two_opt(greedy_order, costs, lock_start=lock_start)
+            cost = _path_cost(refined, costs)
             if cost < best_total_cost:
                 best_total_cost = cost
                 best_order = refined
