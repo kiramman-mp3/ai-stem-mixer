@@ -50,7 +50,9 @@ src/serato.py           copias con Serato Markers2/BeatGrid
 src/housekeeping.py     previsualizaciones temporales y comando clean
 src/main.py             CLI (argparse)
 src/gui*.py, nn_monitor.py, player.py, artwork.py, settings.py   interfaz
-tests/                  una suite por módulo (128 pruebas)
+tests/                  una suite por módulo (130 pruebas)
+scripts/measure_library.py  mide las 4 estrategias en pares fijos de la biblioteca (JSON antes/después)
+.github/workflows/ci.yml    CI: flake8 y pytest en Ubuntu con torch CPU (la GUI se salta sin pantalla)
 MASTER_PROMPT.md        especificación original del proyecto
 roadmap.md              pendientes y resultados medidos
 ```
@@ -63,8 +65,9 @@ pip install -r requirements-intel.txt   # opcional: OpenVINO para GPU Intel
 python -m src.main scan <carpeta> [--device openvino-gpu]
 python -m src.main build-mix salida.wav [--transition-bars 16]
 python -m src.main gui
-python -m pytest          # 128 pruebas, ~1 min
-python -m flake8 src tests
+python -m pytest          # 130 pruebas, ~1 min
+python -m flake8 src tests scripts
+python -m scripts.measure_library data/medicion.json [--compare data/antes.json]
 ```
 
 No hay build: es una aplicación de escritorio que se ejecuta con Python.
